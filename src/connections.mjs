@@ -14,14 +14,16 @@
 import { randomUUID } from "node:crypto";
 import { CONNECTOR_KINDS, connectorSource, githubSource, icsSource, icsUrl } from "./collectors.mjs";
 import { cleanText } from "./todos.mjs";
+import { APPLE_KINDS, appleAvailable, appleSource } from "./apple.mjs";
 import { isValidZone, parseTime, systemZone } from "./schedule-time.mjs";
 import { DEFAULT_WINDOW_HOURS, MAX_PROMPT_CHARS } from "./automations-config.mjs";
 
-export const KINDS = ["ics", "github", ...CONNECTOR_KINDS];
+export const KINDS = ["ics", "github", ...CONNECTOR_KINDS, ...APPLE_KINDS];
 export const MAX_CONNECTIONS = 12;
 const ID_RE = /^c_[0-9a-f-]{36}$/;
 const KIND_TITLE = {
   ics: "Calendar", github: "GitHub", gmail: "Gmail", outlook_mail: "Outlook mail", outlook_calendar: "Outlook calendar",
+  apple_reminders: "Apple Reminders", apple_calendar: "Apple Calendar",
 };
 export const DEFAULT_BRIEFING = {
   enabled: false,
@@ -96,7 +98,9 @@ export function createConnections({ db, log = () => {}, now = Date.now, deps }) 
   // were behind CONDUIT_CONNECTORS=1 until a real read in a freshly signed-in
   // connector profile had been proven).
   const connectorsOn = () => deps.connectorsEnabled === true;
-  const kindOn = (k) => !CONNECTOR_KINDS.includes(k) || connectorsOn();
+  // Apple Reminders and Calendar only where the bridge runs on a Mac (3.10.0).
+  const appleOn = () => (typeof deps.appleAvailable === "boolean" ? deps.appleAvailable : appleAvailable());
+  const kindOn = (k) => (CONNECTOR_KINDS.includes(k) ? connectorsOn() : APPLE_KINDS.includes(k) ? appleOn() : true);
   // Every running read (gh, connector, calendar fetch): the emergency stop
   // ends them all, whoever started them (a briefing or "Check").
   const handles = new Set();
@@ -117,6 +121,7 @@ export function createConnections({ db, log = () => {}, now = Date.now, deps }) 
     try {
       if (r.kind === "ics") src = await icsSource({ ...conn, secret: r.secret }, { tz: tz(), now: at, register });
       else if (r.kind === "github") src = await githubSource(conn, { ghBin: deps.ghBin, env: deps.env, now: at, register });
+      else if (APPLE_KINDS.includes(r.kind)) src = await appleSource(conn, { kind: r.kind, tz: tz(), now: at, register, env: deps.env, available: appleOn(), ...(deps.appleBin ? { bin: deps.appleBin } : {}) });
       else src = await connectorSource(conn, { bin: deps.claudeBin, tz: tz(), configDir: deps.connectorConfigDir, workDir: deps.workDir, env: deps.env, now: at, register, stopped: stoppedNow });
     } catch (e) {
       src = { id: conn.sourceId, title: r.title, status: "error", count: null, newCount: null, fetchedAt: new Date(at).toISOString(), text: "", error: "collect failed" };
