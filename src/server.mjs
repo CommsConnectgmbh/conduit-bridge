@@ -3695,7 +3695,7 @@ if (PAIR_OWNER_EMAIL && process.platform !== "win32" && CLAUDE_ENGINE.isAvailabl
     connectorLogin = createClaudeLogin({ claudeBin: CLAUDE_BIN, env: connectorEnvBase, log: (lvl, msg, o) => log(lvl, msg.replace(/^claude_login/, "connector_login"), o), notify: async () => "off" });
     connections = createConnections({ db: historyDb, log, deps: {
       claudeBin: CLAUDE_BIN, ghBin: findGh(), connectorConfigDir: connectorDir, workDir, env: process.env,
-      connectorsEnabled: process.env.CONDUIT_CONNECTORS === "1",
+      connectorsEnabled: process.env.CONDUIT_CONNECTORS !== "0",
       tz: () => phase4?.tz() || null, connectorLogin,
       onRemoved: (sourceId) => todos?.closeSource(PAIR_OWNER_EMAIL, sourceId),
       stopped: () => emergency.active === true,
@@ -3712,7 +3712,7 @@ async function handleConnections(req, res, path, auth) {
   const loginStatus = () => connectorLogin.status();
   if (path === "/api/connections" && req.method === "GET") {
     // A connector sign-in older than 10 minutes is read again in the background,
-    // but only while the connectors are switched on: with CONDUIT_CONNECTORS off
+    // but only while the connectors are switched on: with CONDUIT_CONNECTORS=0
     // the connector profile is never started.
     if (connections.connectorsEnabled()) {
       const st = connectorLogin.status();

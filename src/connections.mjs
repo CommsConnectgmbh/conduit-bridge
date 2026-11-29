@@ -92,8 +92,9 @@ export function createConnections({ db, log = () => {}, now = Date.now, deps }) 
     setSetting: db.prepare("INSERT INTO cockpit_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"),
   };
   const tz = () => { const t = deps.tz?.(); return t && isValidZone(t) ? t : systemZone(); };
-  // The claude.ai connectors stay behind CONDUIT_CONNECTORS=1 until a run in
-  // a real, freshly signed-in connector profile has been proven (3.9.2).
+  // The claude.ai connectors are on unless CONDUIT_CONNECTORS=0 (3.9.5; they
+  // were behind CONDUIT_CONNECTORS=1 until a real read in a freshly signed-in
+  // connector profile had been proven).
   const connectorsOn = () => deps.connectorsEnabled === true;
   const kindOn = (k) => !CONNECTOR_KINDS.includes(k) || connectorsOn();
   // Every running read (gh, connector, calendar fetch): the emergency stop
