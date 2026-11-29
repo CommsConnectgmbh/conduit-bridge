@@ -64,7 +64,7 @@ ptest("calendar: today and tomorrow as lines, all-day and cancelled marked, no t
   const dir = sandbox();
   const osa = fakeOsa(dir, { status: 3, items: [
     { title: "Dentist", start: "2026-11-30T08:00:00.000Z", end: "2026-11-30T08:30:00.000Z", allDay: false, location: "Praxis", calendar: "Privat", cancelled: false },
-    { title: "Holiday", start: "2026-11-30T23:00:00.000Z", end: "2026-12-01T23:00:00.000Z", allDay: true, location: null, calendar: "Feiertage", cancelled: false },
+    { title: "Holiday", start: "2026-11-30T23:00:00.000Z", end: "2026-12-01T23:00:00.000Z", allDay: true, day: "2026-12-01", location: null, calendar: "Feiertage", cancelled: false },
     { title: "Call", start: "2026-12-01T10:00:00.000Z", end: "2026-12-01T10:15:00.000Z", allDay: false, location: null, calendar: "Work", cancelled: true },
   ] });
   const s = await appleSource({ sourceId: "c-2", title: "Calendar" }, { kind: "apple_calendar", ...opts(osa.bin) });
@@ -141,4 +141,70 @@ ptest("connections: Apple kinds only on a Mac; a reminder reaches the briefing's
   assert.equal(srcs.length, 1);
   assert.deepEqual(srcs[0].tasks, [{ ref: "rem:R1", text: "Pay the invoice", url: null }]);
   assert.match(srcs[0].text, /Pay the invoice \[Work\]/);
+});
+
+// ── The JXA script itself, run against a stand-in EventKit ─────────────────
+// (the real one needs the owner's macOS permission; these cover the script's
+// own decisions: nil answers, due days without a time, all-day days).
+const NIL = { isNil: () => true };
+const nsDate = (ms) => ({ timeIntervalSince1970: ms / 1000, __ms: ms });
+const nsArray = (xs) => ({ count: xs.length, objectAtIndex: (i) => xs[i] });
+function runScript(mode, { reminders, events, status = 3, macDay = (ms) => new Date(ms).toISOString().slice(0, 10) } = {}) {
+  const store = {
+    predicateForIncompleteRemindersWithDueDateStartingEndingCalendars: () => ({}),
+    predicateForEventsWithStartDateEndDateCalendars: () => ({}),
+    fetchRemindersMatchingPredicateCompletion: (_p, cb) => cb(reminders),
+    eventsMatchingPredicate: () => events,
+  };
+  const $ = Object.assign(() => NIL, {
+    EKEntityTypeReminder: 1, EKEntityTypeEvent: 0, NSDefaultRunLoopMode: "default",
+    EKEventStore: { authorizationStatusForEntityType: () => status, alloc: { init: store } },
+    NSRunLoop: { currentRunLoop: { runModeBeforeDate: () => true } },
+    NSDate: { dateWithTimeIntervalSinceNow: () => ({}), dateWithTimeIntervalSince1970: (s) => nsDate(s * 1000) },
+    NSCalendar: { currentCalendar: {
+      dateFromComponents: (c) => nsDate(Date.UTC(c.year, c.month - 1, c.day, c.hour >= 0 && c.hour < 24 ? c.hour : 0)),
+      componentsFromDate: (_u, d) => { const [y, m, dd] = macDay(d.__ms).split("-").map(Number); return { year: y, month: m, day: dd }; },
+    } },
+  });
+  const ObjC = { import: () => {}, unwrap: (v) => v };
+  const run = new Function("ObjC", "$", `${APPLE_SCRIPT}\nreturn run;`)(ObjC, $);
+  return JSON.parse(run([mode, String(NOW), String(NOW + 2 * 86_400_000), "100"]));
+}
+
+test("script: a nil answer from EventKit is a failure, never an empty list", () => {
+  assert.deepEqual(runScript("reminders", { reminders: NIL }), { status: 3, error: "fetch" });
+  assert.deepEqual(runScript("reminders", { reminders: null }), { status: 3, error: "fetch" });
+  assert.deepEqual(runScript("calendar", { events: NIL }), { status: 3, error: "fetch" });
+  assert.deepEqual(runScript("reminders", { reminders: nsArray([]) }), { status: 3, asked: false, items: [], cut: false }, "a real empty list stays empty");
+  assert.deepEqual(runScript("reminders", { status: 2 }), { status: 2, asked: false });
+  assert.deepEqual(runScript("other"), { error: "mode" });
+});
+
+ptest("a failed reminders read closes no open to-do", async () => {
+  const dir = sandbox();
+  const s = await appleSource(conn, { kind: "apple_reminders", ...opts(fakeOsa(dir, runScript("reminders", { reminders: NIL })).bin) });
+  assert.deepEqual([s.status, s.error, s.tasks], ["error", "Reminders could not be read", undefined]);
+  const t = await appleSource(conn, { kind: "apple_reminders", ...opts(fakeOsa(sandbox(), { status: 3, error: "timeout" }).bin) });
+  assert.match(t.error, /did not answer in time/);
+});
+
+ptest("script + collector: a due day without a time and an all-day event keep the Mac's calendar day in any briefing zone", async () => {
+  const rem = (title, comps) => ({ calendarItemIdentifier: `id-${title}`, title, calendar: { title: "Work" }, dueDateComponents: comps, priority: 0 });
+  const out = runScript("reminders", { reminders: nsArray([
+    rem("Day only", { year: 2026, month: 12, day: 1, hour: 9223372036854775807, isNil: () => false }),
+    rem("Timed", { year: 2026, month: 12, day: 1, hour: 8, isNil: () => false }),
+    rem("No due", NIL),
+  ]) });
+  assert.deepEqual(out.items.map((x) => [x.title, x.due, x.dueDay]), [["Day only", null, "2026-12-01"], ["Timed", "2026-12-01T08:00:00.000Z", null], ["No due", null, null]]);
+  // The Mac is in Berlin: the all-day event of 1 December starts 2026-11-30T23:00Z there.
+  const berlinDay = (ms) => new Date(ms).toLocaleDateString("en-CA", { timeZone: "Europe/Berlin" });
+  const ev = { title: "Holiday", startDate: nsDate(Date.UTC(2026, 10, 30, 23)), endDate: nsDate(Date.UTC(2026, 11, 1, 23)), isAllDay: true, location: NIL, calendar: { title: "Feiertage" }, status: 0 };
+  const cal = runScript("calendar", { events: nsArray([ev]), macDay: berlinDay });
+  assert.equal(cal.items[0].day, "2026-12-01");
+  for (const tz of ["Europe/Berlin", "America/New_York", "Pacific/Auckland"]) {
+    const s = await appleSource({ sourceId: "c-2", title: "Calendar" }, { kind: "apple_calendar", ...opts(fakeOsa(sandbox(), cal).bin, { tz }) });
+    assert.match(s.text, /Tue 01\/12, all day: Holiday/, tz);
+    const r = await appleSource(conn, { kind: "apple_reminders", ...opts(fakeOsa(sandbox(), out).bin, { tz }) });
+    assert.match(r.text, /Day only \[Work\] \(due Tue 01\/12\)/, tz);
+  }
 });

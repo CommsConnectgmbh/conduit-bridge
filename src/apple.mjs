@@ -34,6 +34,9 @@ export const APPLE_SCRIPT = String.raw`
 ObjC.import('EventKit'); ObjC.import('Foundation');
 function pump(f, secs) { const end = Date.now() + secs * 1000; while (!f.done && Date.now() < end) $.NSRunLoop.currentRunLoop.runModeBeforeDate($.NSDefaultRunLoopMode, $.NSDate.dateWithTimeIntervalSinceNow(0.1)); }
 function iso(d) { if (!d || d.isNil && d.isNil()) return null; const s = d.timeIntervalSince1970; return typeof s === 'number' ? new Date(s * 1000).toISOString() : null; }
+function nil(v) { return !v || (typeof v.isNil === 'function' && v.isNil()); }
+// A calendar day on the Mac's own calendar (no time zone conversion later).
+function day(d) { if (nil(d)) return null; const c = $.NSCalendar.currentCalendar.componentsFromDate(28, d); return String(c.year).padStart(4, '0') + '-' + String(c.month).padStart(2, '0') + '-' + String(c.day).padStart(2, '0'); }
 function str(v) { if (!v || (v.isNil && v.isNil())) return null; const s = ObjC.unwrap(v); return typeof s === 'string' ? s : null; }
 function run(argv) {
   const mode = argv[0], max = Number(argv[3]) || 100;
@@ -56,19 +59,27 @@ function run(argv) {
     store.fetchRemindersMatchingPredicateCompletion(store.predicateForIncompleteRemindersWithDueDateStartingEndingCalendars($(), $(), $()), function (rs) { f.list = rs; f.done = true; });
     pump(f, 30);
     if (!f.done) return JSON.stringify({ status: status, error: 'timeout' });
-    const n = f.list ? Number(f.list.count) : 0;
+    // nil is EventKit's failure, not an empty list: never report it as "no reminders".
+    if (nil(f.list)) return JSON.stringify({ status: status, error: 'fetch' });
+    const n = Number(f.list.count);
+    if (!Number.isInteger(n) || n < 0) return JSON.stringify({ status: status, error: 'fetch' });
     for (let i = 0; i < n && items.length < max + 1; i++) {
       const r = f.list.objectAtIndex(i);
-      const due = r.dueDateComponents && !r.dueDateComponents.isNil() ? $.NSCalendar.currentCalendar.dateFromComponents(r.dueDateComponents) : null;
-      items.push({ id: str(r.calendarItemIdentifier), title: str(r.title), list: str(r.calendar.title), due: due ? iso(due) : null, priority: Number(r.priority) || 0 });
+      const dc = nil(r.dueDateComponents) ? null : r.dueDateComponents;
+      const due = dc ? $.NSCalendar.currentCalendar.dateFromComponents(dc) : null;
+      // A due day without a time is a calendar day, not midnight somewhere.
+      const timed = dc && Number(dc.hour) >= 0 && Number(dc.hour) < 24;
+      items.push({ id: str(r.calendarItemIdentifier), title: str(r.title), list: str(r.calendar.title), due: due && timed ? iso(due) : null, dueDay: due && !timed ? day(due) : null, priority: Number(r.priority) || 0 });
     }
   } else {
     const from = $.NSDate.dateWithTimeIntervalSince1970(Number(argv[1]) / 1000), to = $.NSDate.dateWithTimeIntervalSince1970(Number(argv[2]) / 1000);
     const evs = store.eventsMatchingPredicate(store.predicateForEventsWithStartDateEndDateCalendars(from, to, $()));
+    if (nil(evs)) return JSON.stringify({ status: status, error: 'fetch' });
     const n = Number(evs.count);
+    if (!Number.isInteger(n) || n < 0) return JSON.stringify({ status: status, error: 'fetch' });
     for (let i = 0; i < n && items.length < max + 1; i++) {
       const e = evs.objectAtIndex(i);
-      items.push({ title: str(e.title), start: iso(e.startDate), end: iso(e.endDate), allDay: !!e.isAllDay, location: str(e.location), calendar: str(e.calendar.title), cancelled: Number(e.status) === 3 });
+      items.push({ title: str(e.title), start: iso(e.startDate), end: iso(e.endDate), allDay: !!e.isAllDay, day: e.isAllDay ? day(e.startDate) : null, location: str(e.location), calendar: str(e.calendar.title), cancelled: Number(e.status) === 3 });
     }
   }
   const cut = items.length > max;
@@ -110,9 +121,11 @@ const fmt = (isoStr, tz) => {
   if (Number.isNaN(d.getTime())) return null;
   return d.toLocaleString("en-GB", { timeZone: tz, weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 };
-const dayFmt = (isoStr, tz) => {
-  const d = new Date(isoStr || "");
-  return Number.isNaN(d.getTime()) ? null : d.toLocaleDateString("en-GB", { timeZone: tz, weekday: "short", day: "2-digit", month: "2-digit" });
+// A calendar day (YYYY-MM-DD) as it is, without any time zone conversion.
+const dayFmt = (day) => {
+  if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+  const d = new Date(`${day}T12:00:00Z`);
+  return Number.isNaN(d.getTime()) ? null : d.toLocaleDateString("en-GB", { timeZone: "UTC", weekday: "short", day: "2-digit", month: "2-digit" });
 };
 
 /** Apple Reminders or Calendar as a collect source. Never throws. */
@@ -131,6 +144,7 @@ export async function appleSource(conn, { kind, tz, now = Date.now(), register =
   let j;
   try { j = JSON.parse(String(r.out).trim()); } catch { return errorSource(id, title, at, `${what} answered in an unexpected format`); }
   if (!j || typeof j !== "object") return errorSource(id, title, at, `${what} answered in an unexpected format`);
+  if (j.error) return errorSource(id, title, at, j.error === "timeout" ? `${what} did not answer in time` : `${what} could not be read`);
   if (j.status !== 3) {
     const where = `System Settings > Privacy & Security > ${kind === "apple_reminders" ? "Reminders" : "Calendars"}`;
     return errorSource(id, title, at, j.status === 0 ? `macOS has not been asked yet: tap Check while you are at the Mac and allow it (${where})`
@@ -144,7 +158,7 @@ export async function appleSource(conn, { kind, tz, now = Date.now(), register =
     for (const x of j.items) {
       const t = (cleanText(String(x?.title || "")) || "").slice(0, 200) || "(no title)";
       const list = (cleanText(String(x?.list || "")) || "").slice(0, 60);
-      const due = fmt(x?.due, tz);
+      const due = fmt(x?.due, tz) || dayFmt(x?.dueDay);
       lines.push(`- ${t}${list ? ` [${list}]` : ""}${due ? ` (due ${due})` : ""}${x?.priority >= 1 && x?.priority <= 4 ? " (high priority)" : ""}`);
       const ref = `rem:${String(x?.id || "")}`.slice(0, 128);
       if (x?.id && REF_RE.test(ref)) tasks.push({ ref, text: `${t}${due ? ` (due ${due})` : ""}`.slice(0, 300), url: null });
@@ -153,7 +167,7 @@ export async function appleSource(conn, { kind, tz, now = Date.now(), register =
     lines.push(`Apple calendar, today and tomorrow (${tz}), ${j.items.length}${j.cut ? "+" : ""} events:`);
     for (const x of j.items) {
       const t = (cleanText(String(x?.title || "")) || "").slice(0, 200) || "(no title)";
-      const when = x?.allDay ? `${dayFmt(x?.start, tz) || "?"}, all day` : `${fmt(x?.start, tz) || "?"} to ${fmt(x?.end, tz) || "?"}`;
+      const when = x?.allDay ? `${dayFmt(x?.day) || "?"}, all day` : `${fmt(x?.start, tz) || "?"} to ${fmt(x?.end, tz) || "?"}`;
       const loc = (cleanText(String(x?.location || "")) || "").slice(0, 120);
       const cal = (cleanText(String(x?.calendar || "")) || "").slice(0, 60);
       lines.push(`- ${when}: ${t}${loc ? ` @ ${loc}` : ""}${cal ? ` [${cal}]` : ""}${x?.cancelled ? " (cancelled)" : ""}`);
