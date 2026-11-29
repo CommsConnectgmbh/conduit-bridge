@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { createConnections, validateBriefing } from "../src/connections.mjs";
-import { checkConnectorInit, connectorCall, connectorSource, fetchIcs, githubSource, icsSource, icsUrl, publicLookup, runConnector } from "../src/collectors.mjs";
+import { checkConnectorInit, connectorCall, connectorEnv, connectorSource, fetchIcs, githubSource, icsSource, icsUrl, publicLookup, runConnector } from "../src/collectors.mjs";
 import { createAutomations } from "../src/automations.mjs";
 import { zonedTime } from "../src/schedule-time.mjs";
 
@@ -391,6 +391,52 @@ ptest("switching the app briefing off during its run lets that run finish with t
   assert.equal(a._config(), null, "and gone once the run ended");
 });
 
+test("connector: Outlook's JSON lines are counted and reduced to what a briefing needs", async () => {
+  // The shape of the real Microsoft 365 connector answer (seen live, 3.9.5), with made-up values.
+  const mail = (n) => JSON.stringify({ uri: `mail:///messages/${n}`, id: `AAMk${n}`, subject: `Offer ${n}`, sender: "a@example.com", senderName: "Anna",
+    recipients: ["me@example.com"], namedRecipients: [{ name: "Me" }], receivedDateTime: "2026-11-29T08:00:00Z", sentDateTime: "2026-11-29T07:59:00Z",
+    summary: "Short preview", hasAttachments: false, importance: "normal", isRead: false, webLink: "https://outlook.office365.com/owa/?ItemID=SECRETLINK", internetMessageId: "<x@y>", offset: n });
+  const data = [mail(1), mail(2), JSON.stringify({ moreResults: true, nextOffset: 2, totalResultCount: 40, note: "more" })].join("\n");
+  const s = await connectorSource({ sourceId: "c-o", title: "Outlook", kind: "outlook_mail" }, {
+    tz: TZ, now: NOW, statusFn: async () => ({ loggedIn: true }),
+    runFn: async () => ({ ok: true, data, call: connectorCall("outlook_mail", { tz: TZ, now: NOW }) }),
+  });
+  assert.equal(s.status, "ok");
+  assert.equal(s.count, 2, "one per mail, not the closing line");
+  assert.match(s.text, /Offer 1/);
+  assert.match(s.text, /Anna/);
+  assert.match(s.text, /totalResultCount/);
+  for (const gone of ["SECRETLINK", "AAMk1", "me@example.com", "internetMessageId", "<x@y>"]) assert.ok(!s.text.includes(gone), gone);
+  const ev = JSON.stringify({ uri: "cal:///e/1", id: "AAMkE1", subject: "Dentist", organizer: "o@example.com", organizerName: "Dr. B", attendees: ["me@example.com"],
+    start: { dateTime: "2026-11-30T09:00:00", timeZone: "W. Europe Standard Time" }, end: { dateTime: "2026-11-30T09:30:00", timeZone: "W. Europe Standard Time" },
+    location: { displayName: "Praxis" }, isAllDay: false, isCancelled: false, showAs: "busy", webLink: "https://outlook.office365.com/calendar/SECRETEV" });
+  const c = await connectorSource({ sourceId: "c-c", title: "Cal", kind: "outlook_calendar" }, {
+    tz: TZ, now: NOW, statusFn: async () => ({ loggedIn: true }),
+    runFn: async () => ({ ok: true, data: ev + "\n" + JSON.stringify({ totalResultCount: 1 }), call: connectorCall("outlook_calendar", { tz: TZ, now: NOW }) }),
+  });
+  assert.equal(c.count, 1);
+  assert.match(c.text, /Dentist/);
+  assert.match(c.text, /Praxis/);
+  assert.ok(!c.text.includes("SECRETEV") && !c.text.includes("AAMkE1") && !c.text.includes("me@example.com"));
+  // One mail as a single object, and mails as an array: counted and reduced alike.
+  for (const [what, d, n] of [["single object", mail(7), 1], ["array", `[${mail(8)},${mail(9)}]`, 2]]) {
+    const one = await connectorSource({ sourceId: "c-o", title: "Outlook", kind: "outlook_mail" }, {
+      tz: TZ, now: NOW, statusFn: async () => ({ loggedIn: true }),
+      runFn: async () => ({ ok: true, data: d, call: connectorCall("outlook_mail", { tz: TZ, now: NOW }) }),
+    });
+    assert.equal(one.count, n, what);
+    assert.match(one.text, /Offer [789]/, what);
+    for (const gone of ["SECRETLINK", "AAMk", "me@example.com", "<x@y>"]) assert.ok(!one.text.includes(gone), `${what}: ${gone}`);
+  }
+  // Plain text that is not JSON stays as it is, uncounted.
+  const t = await connectorSource({ sourceId: "c-t", title: "T", kind: "outlook_mail" }, {
+    tz: TZ, now: NOW, statusFn: async () => ({ loggedIn: true }),
+    runFn: async () => ({ ok: true, data: "No messages found.", call: connectorCall("outlook_mail", { tz: TZ, now: NOW }) }),
+  });
+  assert.equal(t.count, null);
+  assert.match(t.text, /No messages found\./);
+});
+
 test("connector: an emergency stop during the sign-in check starts no Claude", async () => {
   let stopped = false, ran = false;
   const s = await connectorSource({ sourceId: "c-g", title: "Gmail", kind: "gmail" }, {
@@ -504,7 +550,15 @@ ptest("a switched-off connection is not read on request either: no collector sta
   assert.equal(existsSync(started), false, "gh never ran");
 });
 
-test("the claude.ai connectors stay off unless CONDUIT_CONNECTORS=1", async () => {
+test("connectorEnv: connectors connected before the first event, fixed and not from the environment", () => {
+  const e = connectorEnv({ PATH: "/usr/bin", MCP_CONNECTION_NONBLOCKING: "1", CLAUDE_CODE_OAUTH_TOKEN: "t", ANTHROPIC_API_KEY: "k" }, "/p");
+  assert.equal(e.MCP_CONNECTION_NONBLOCKING, "0");
+  assert.equal(e.CLAUDE_CONFIG_DIR, "/p");
+  assert.equal(e.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+  assert.equal(e.ANTHROPIC_API_KEY, undefined);
+});
+
+test("the claude.ai connectors are switched off only by CONDUIT_CONNECTORS=0", async () => {
   const off = store({ connectorsEnabled: false });
   const st = await off.c.status();
   assert.ok(!st.kinds.some((k) => k.viaClaude), "not offered");

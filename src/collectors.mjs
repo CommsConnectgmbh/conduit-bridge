@@ -202,6 +202,20 @@ export async function githubSource(conn, { ghBin, env, now = Date.now(), registe
 // ── claude.ai connectors ──────────────────────────────────────────────────
 
 /** What each connector kind may call, with arguments the bridge fixes. */
+// The Microsoft 365 connector answers in JSON lines: one object per mail or
+// event (with an "id"), then one line about the rest of the list. Each item
+// keeps only what a briefing needs; links, ids and recipient lists stay out.
+const countRows = (rows) => (Array.isArray(rows) ? rows.filter((o) => o && typeof o === "object" && !Array.isArray(o) && typeof o.id === "string").length : null);
+const pick = (keys) => (o) => (o && typeof o === "object" && typeof o.id === "string" ? Object.fromEntries(keys.filter((k) => o[k] !== undefined).map((k) => [k, o[k]])) : o);
+/** The tool's text as JSON: one value, or JSON lines (every line one value). */
+export function parseToolData(data) {
+  const t = String(data ?? "");
+  try { return { value: JSON.parse(t), lines: false }; } catch { /* not one value */ }
+  const ls = t.split("\n").filter((l) => l.trim());
+  if (!ls.length) return null;
+  try { return { value: ls.map((l) => JSON.parse(l)), lines: true }; } catch { return null; }
+}
+
 export function connectorCall(kind, { tz, now = Date.now() }) {
   const today = localDate(now, tz);
   const iso = (d) => new Date(zonedTime(d, 0, 0, tz)).toISOString();
@@ -211,10 +225,10 @@ export function connectorCall(kind, { tz, now = Date.now() }) {
         label: "Unread Gmail in the inbox, last 3 days (newest 30)", count: (j) => (Array.isArray(j?.threads) ? j.threads.length : (j && typeof j === "object" && !Object.keys(j).length ? 0 : null)) };
     case "outlook_mail":
       return { tool: "mcp__claude_ai_Microsoft_365__outlook_email_search", args: { order: "newest", limit: 25 },
-        label: "Newest 25 Outlook mails in the inbox", count: null };
+        label: "Newest 25 Outlook mails in the inbox", count: countRows, row: pick(["subject", "senderName", "sender", "receivedDateTime", "isRead", "importance", "hasAttachments", "summary"]) };
     case "outlook_calendar":
       return { tool: "mcp__claude_ai_Microsoft_365__outlook_calendar_search", args: { query: "*", afterDateTime: iso(today), beforeDateTime: iso(addDays(today, 2)), limit: 25, order: "oldest" },
-        label: `Outlook calendar, today and tomorrow (${tz})`, count: null };
+        label: `Outlook calendar, today and tomorrow (${tz})`, count: countRows, row: pick(["subject", "start", "end", "isAllDay", "isCancelled", "showAs", "location", "organizerName"]) };
     default:
       return null;
   }
@@ -226,7 +240,12 @@ export const CONNECTOR_KINDS = ["gmail", "outlook_mail", "outlook_calendar"];
 const CONN_ENV_ALLOW = ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
   "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"];
 export function connectorEnv(env, configDir) {
-  const out = { FORCE_COLOR: "0", NO_COLOR: "1", CLAUDE_CONFIG_DIR: configDir, BROWSER: "/usr/bin/true" };
+  // MCP_CONNECTION_NONBLOCKING=0: the CLI connects the claude.ai connectors
+  // before its first event. Without it a profile that is not yet known to
+  // them loads them in the background, the first event lists none, and the
+  // read stops as "connector not connected" (seen live in a fresh profile, 3.9.5).
+  // Fixed here, never taken from the environment.
+  const out = { FORCE_COLOR: "0", NO_COLOR: "1", CLAUDE_CONFIG_DIR: configDir, BROWSER: "/usr/bin/true", MCP_CONNECTION_NONBLOCKING: "0" };
   for (const k of CONN_ENV_ALLOW) if (typeof env[k] === "string") out[k] = env[k];
   return out;
 }
@@ -380,8 +399,16 @@ export async function connectorSource(conn, opts) {
   if (opts.stopped?.()) return { ...errorSource(id, title, at, "stopped"), stopped: true };
   const r = await (opts.runFn || runConnector)({ ...opts, kind: conn.kind, now: at });
   if (!r.ok) return { ...errorSource(id, title, at, r.why), signedOut: !!r.signedOut };
-  let count = null;
-  try { const j = JSON.parse(r.data); count = typeof r.call.count === "function" ? r.call.count(j) : (Array.isArray(j) ? j.length : null); } catch { /* text, not JSON */ }
-  const c = clip(`${r.call.label}:\n${r.data || "(empty)"}`);
+  let count = null, data = r.data;
+  const parsed = parseToolData(r.data);
+  if (parsed) {
+    // A per-item connector (Outlook) is always a list: JSON lines, an array,
+    // or a single object (one mail) all become rows, counted and reduced.
+    const perRow = typeof r.call.row === "function";
+    const j = perRow && !Array.isArray(parsed.value) ? [parsed.value] : parsed.value;
+    try { count = typeof r.call.count === "function" ? r.call.count(j) : (Array.isArray(j) ? j.length : null); } catch { count = null; }
+    if (perRow) data = j.map((o) => JSON.stringify(r.call.row(o))).join("\n");
+  }
+  const c = clip(`${r.call.label}:\n${data || "(empty)"}`);
   return { id, title, status: c.cut ? "truncated" : "ok", count, newCount: null, fetchedAt: nowIso(at), text: c.text };
 }

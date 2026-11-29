@@ -145,7 +145,7 @@ const LOG = ${JSON.stringify(fakeLog)};
 const STATUS = process.env.CLAUDE_CONFIG_DIR ? process.env.CLAUDE_CONFIG_DIR + "/fake-status.json" : process.env.FAKE_STATUS_FILE;
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
 if (process.argv[2] === "auth") {
-  appendFileSync(LOG, JSON.stringify({ pid: process.pid, auth: process.argv[3], cfg: process.env.CLAUDE_CONFIG_DIR || null, token: !!process.env.CLAUDE_CODE_OAUTH_TOKEN, browser: process.env.BROWSER || null }) + "\\n");
+  appendFileSync(LOG, JSON.stringify({ pid: process.pid, ppid: process.ppid, auth: process.argv[3], cfg: process.env.CLAUDE_CONFIG_DIR || null, token: !!process.env.CLAUDE_CODE_OAUTH_TOKEN, browser: process.env.BROWSER || null }) + "\\n");
   if (process.argv[3] === "status") {
     // The bridge's own sign-in: its token. Without it: the stored login.
     if (process.env.CLAUDE_CODE_OAUTH_TOKEN) out({ loggedIn: true, authMethod: "oauth_token", loginExpiresAt: null });
@@ -167,7 +167,10 @@ if (process.argv[2] === "auth") {
   const tool = process.argv[process.argv.indexOf("--allowedTools") + 1];
   let input = ""; process.stdin.on("data", (d) => { input += d; }); process.stdin.on("end", () => {
     const args = JSON.parse(input.split("\\n")[2]);
-    out({ type: "system", subtype: "init", tools: [tool, "mcp__claude_ai_Gmail__send_message"], mcp_servers: [{ name: "claude.ai Gmail", status: "connected" }], slash_commands: [], plugins: [], permissionMode: "dontAsk" });
+    // Like the real CLI (2.1.x): unless MCP_CONNECTION_NONBLOCKING is off, the
+    // claude.ai connectors load in the background and the first event has none.
+    const blocking = /^(0|false)$/i.test(process.env.MCP_CONNECTION_NONBLOCKING || "");
+    out({ type: "system", subtype: "init", tools: blocking ? [tool, "mcp__claude_ai_Gmail__send_message"] : [], mcp_servers: blocking ? [{ name: "claude.ai Gmail", status: "connected" }] : [], slash_commands: [], plugins: [], permissionMode: "dontAsk" });
     out({ type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: tool, input: args }] } });
     out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "text", text: JSON.stringify({ threads: [{ id: "a" }, { id: "b" }, { id: "c" }] }) }] }] } });
     out({ type: "result", subtype: "success", is_error: false, result: "DONE" });
@@ -375,7 +378,7 @@ test("connections: owner only, the calendar link stays on the bridge, settings s
   assert.ok(!JSON.stringify(list.body).includes("SECRETKEY123"), "the link never goes back");
   assert.ok(!bridge.logs.text.includes("SECRETKEY123"), "nor into the log");
   assert.deepEqual(list.body.connections.map((x) => x.kind), ["ics"]);
-  assert.ok(!list.body.kinds.some((k) => k.viaClaude), "connectors are off by default (3.9.2)");
+  assert.ok(list.body.kinds.some((k) => k.kind === "gmail" && k.viaClaude), "connectors are on by default (3.9.5)");
   // The test's automations.json defines alerts only... it is the file's briefing that counts.
   const sb = await c.call("POST", "/api/connections/briefing", { enabled: true, time: "06:45", days: [1, 2, 3, 4, 5], prompt: "Kurz." });
   assert.equal(sb.head.status, 200);
@@ -395,18 +398,19 @@ test("connections: owner only, the calendar link stays on the bridge, settings s
 // read through it, without the bridge's token.
 test("connector profile: sign in from the phone, then Gmail is read through it", { skip: !POSIX, timeout: 90_000 }, async () => {
   await stopBridge("SIGTERM");
-  // Without the switch the connectors are not there at all.
-  bridge = await startBridge({ warm: false, env: { CLAUDE_CODE_OAUTH_TOKEN: "bridge-token" } });
+  // Switched off with CONDUIT_CONNECTORS=0 the connectors are not there at all.
+  bridge = await startBridge({ warm: false, env: { CLAUDE_CODE_OAUTH_TOKEN: "bridge-token", CONDUIT_CONNECTORS: "0" } });
   let c = await client({ sid: SID_A });
   assert.equal((await c.call("POST", "/api/connections", { kind: "gmail" })).head.status, 400);
   assert.equal((await c.call("GET", "/api/connector-login")).head.status, 404);
   assert.ok(!(await c.call("GET", "/api/connections")).body.kinds.some((k) => k.viaClaude));
   // Nor is the connector profile ever started, not even for a sign-in check (3.9.3).
   await new Promise((r) => setTimeout(r, 1500));
-  assert.deepEqual(fakeRuns().filter((r) => (r.cfg || "").endsWith("connector-profile")), [], "no run in the connector profile while the switch is off");
+  assert.deepEqual(fakeRuns().filter((r) => r.ppid === bridge.proc.pid && (r.cfg || "").endsWith("connector-profile")), [], "no run in the connector profile while the switch is off");
   c.close();
   await stopBridge("SIGTERM");
-  bridge = await startBridge({ warm: false, env: { CLAUDE_CODE_OAUTH_TOKEN: "bridge-token", CONDUIT_CONNECTORS: "1" } });
+  // By default (3.9.5) they are on.
+  bridge = await startBridge({ warm: false, env: { CLAUDE_CODE_OAUTH_TOKEN: "bridge-token" } });
   c = await client({ sid: SID_A });
   const add = await c.call("POST", "/api/connections", { kind: "gmail" });
   assert.equal(add.head.status, 200);
