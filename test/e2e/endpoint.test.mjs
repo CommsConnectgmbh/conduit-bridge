@@ -116,6 +116,21 @@ test("chat channel carries length-prefixed JSON both ways", async () => {
   await session.goaway();
 });
 
+test("a revoked device cannot open new channels on a session that is still open", async () => {
+  const t = wsTransport(); await t.ready;
+  const { session } = await connect({ transport: t, host: HOST, device, bridgeKey: identity.publicKey, hello: {} });
+  const key = Buffer.from(device.publicKey).toString("hex");
+  assert.equal((await rpc(session, "GET", "/api/status")).head.status, 200);
+  devices.get(key).revoked_at = Date.now(); // revoked, session not ended yet
+  const ch = await session.open(KIND.RPC, { method: "GET", path: "/api/status", headers: {} });
+  const info = await new Promise((res) => ch.on("close", res));
+  assert.equal(info.reason, "revoked");
+  const chat = await session.open(KIND.CHAT, { sid: "abcdef12345" });
+  assert.equal((await new Promise((res) => chat.on("close", res))).reason, "revoked");
+  devices.get(key).revoked_at = null; // restore for the following tests
+  await session.goaway();
+});
+
 test("revoking a device ends its live sessions and blocks reconnects", async () => {
   const t = wsTransport(); await t.ready;
   const { session } = await connect({ transport: t, host: HOST, device, bridgeKey: identity.publicKey, hello: {} });

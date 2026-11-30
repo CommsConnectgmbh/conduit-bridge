@@ -128,6 +128,10 @@ export function createE2eEndpoint(deps) {
       deps.log("info", "e2e_session_close", { device: device.device_id, code: info.code });
     });
     session.on("channel", (ch) => {
+      // Every channel re-checks the device: a revocation must stop new
+      // requests at once, also on a session that is still being ended.
+      const now = deps.devices.get(key);
+      if (!now || now.revoked_at) { ch.close(CLOSE.REFUSED, "revoked"); return; }
       deps.devices.touch(key);
       if (ch.kind === KIND.RPC) return serveRpc(ch, auth).catch((e) => {
         deps.log("error", "e2e_rpc_failed", { device: device.device_id, err: String(e?.message || e).slice(0, 120) });
@@ -281,6 +285,8 @@ export class E2eResponse {
   on(ev, cb) { (this.#listeners[ev] ||= []).push(cb); return this; }
   once(ev, cb) { return this.on(ev, cb); }
   flushHeaders() { this.#sendHead(); }
+  /** Settles once everything written so far has been handed to the channel. */
+  get flushed() { return this.#chain; }
 
   writeHead(status, headers = {}) {
     this.statusCode = status;

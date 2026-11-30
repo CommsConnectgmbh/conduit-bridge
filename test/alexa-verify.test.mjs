@@ -81,6 +81,17 @@ test("a request id is forgotten only after the timestamp window", async () => {
   await assert.rejects(v({ certUrl: URL_OK, signature256: sign(b), body: b }), /timestamp/);
 });
 
+test("replay exactly at the inclusive edge of both windows is still refused", async () => {
+  let t = Date.now();
+  const v = createAlexaVerifier({ fetchImpl: async () => new Response(chainPem), roots: [rootPem], now: () => t });
+  // Timestamp at the far future edge, accepted now ...
+  const b = body(new Date(t + 150_000).toISOString(), "amzn1.echo-api.request.edge");
+  await v({ certUrl: URL_OK, signature256: sign(b), body: b });
+  // ... and still inside the timestamp window 300 s later (|now - ts| = 150 s).
+  t += 300_000;
+  await assert.rejects(v({ certUrl: URL_OK, signature256: sign(b), body: b }), /replay/);
+});
+
 test("a signed request without requestId is refused", async () => {
   const b = JSON.stringify({ version: "1.0", request: { type: "LaunchRequest", timestamp: new Date().toISOString() } });
   await assert.rejects(verifier(chainPem)({ certUrl: URL_OK, signature256: sign(b), body: b }), /requestId/);

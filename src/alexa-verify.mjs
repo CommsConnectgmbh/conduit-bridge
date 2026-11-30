@@ -67,10 +67,12 @@ export function createAlexaVerifier({ fetchImpl = fetch, roots = rootCertificate
 
   function firstUse(requestId) {
     const t = now();
-    for (const [id, until] of seen) { if (until <= t) seen.delete(id); else break; }
+    for (const [id, until] of seen) { if (until < t) seen.delete(id); else break; }
     if (seen.has(requestId)) return false;
     if (seen.size >= SEEN_MAX) throw new AlexaVerifyError("too many requests in the replay window");
-    // Twice the skew: a timestamp may lie MAX_SKEW_MS ahead of or behind now.
+    // Twice the skew: a timestamp may lie MAX_SKEW_MS ahead of or behind now,
+    // both ends inclusive, so the id is kept through the last instant at
+    // which the same request would still pass the timestamp check.
     seen.set(requestId, t + 2 * MAX_SKEW_MS);
     return true;
   }

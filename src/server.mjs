@@ -504,6 +504,9 @@ setInterval(() => {
   }
 }, 5 * 60_000).unref();
 
+/** fn, called at most once. */
+function once(fn) { let done = false; return () => { if (!done) { done = true; fn(); } }; }
+
 function json(res, code, obj) {
   // The web app (app.tryconduit.de) calls these endpoints cross-origin through
   // the tunnel, so every JSON response needs the CORS origin header — without
@@ -1193,17 +1196,23 @@ async function handleApi(req, res, u, auth) {
     if (dm && req.method === "DELETE") {
       const target = listE2eDevices(email).find((r) => r.device_id === dm[1]);
       const revoked = revokeE2eDevice(dm[1], email);
-      if (target && revoked) {
-        // A device that disconnects itself gets its answer first: ending the
-        // session right away dropped the reply, so the app could not tell a
-        // done revocation from a failed one.
-        if (target.device_id === auth.deviceId) setTimeout(() => e2e.kickDevice(target.pubkey), 300).unref?.();
-        else e2e.kickDevice(target.pubkey);
-      }
+      const self = !!(target && revoked && target.device_id === auth.deviceId);
+      if (target && revoked && !self) e2e.kickDevice(target.pubkey);
       // Codes the device minted before it was revoked must not bring it back.
       const codesDropped = target ? revokeCodesIssuedBy(`device:${target.device_id}`) : 0;
       log("info", "e2e_device_revoked", { device: dm[1], by: auth.deviceId, revoked, codesDropped });
-      return json(res, 200, { ok: true, revoked: !!revoked });
+      json(res, 200, { ok: true, revoked: !!revoked });
+      if (self) {
+        // A device that disconnects itself gets its answer first: ending the
+        // session right away dropped the reply, so the app could not tell a
+        // done revocation from a failed one. The session ends once the answer
+        // is out (at the latest after 5 s); new channels are refused already
+        // (the endpoint checks the device on every channel).
+        const kick = once(() => e2e.kickDevice(target.pubkey));
+        Promise.resolve(res.flushed).then(kick, kick);
+        setTimeout(kick, 5000).unref?.();
+      }
+      return;
     }
   }
   if (path === "/api/e2e/pair-code" && req.method === "POST") {
