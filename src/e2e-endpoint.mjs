@@ -241,15 +241,31 @@ export function createE2eEndpoint(deps) {
   return { handleUpgrade, kickDevice, hasSession, close: () => wss.close() };
 }
 
+// How long a closing connection may take to hand over what is still in its
+// send buffer and finish the WebSocket closing handshake before it is cut.
+export const CLOSE_DRAIN_MS = 2000;
+
 /** `ws` WebSocket as a session transport. Text frames end the connection. */
-function wsTransport(ws) {
+export function wsTransport(ws, { drainMs = CLOSE_DRAIN_MS } = {}) {
   const t = {
     // When the device last sent anything on this connection (any session
     // frame, including its keepalive pongs). A chat channel inside the session
     // counts that as the device being there; see ChannelSocket.peerActiveAt.
     lastRxAt: Date.now(),
     send(bytes) { ws.send(bytes, { binary: true }); },
-    close() { try { ws.terminate(); } catch { /* gone */ } },
+    // A clean WebSocket close, not a cut: frames already handed to the socket
+    // (the last answer, the GOAWAY) still reach the device. Cutting the socket
+    // at once (terminate) dropped whatever its send buffer still held, so an
+    // answer written just before the session ended could be lost. The session
+    // itself is closed already and reads nothing more; a device that does not
+    // finish the closing handshake is cut off after drainMs.
+    close() {
+      if (ws.readyState === ws.CLOSED) return;
+      const cut = setTimeout(() => { try { ws.terminate(); } catch { /* gone */ } }, drainMs);
+      cut.unref?.();
+      ws.once("close", () => clearTimeout(cut));
+      try { ws.close(1000); } catch { try { ws.terminate(); } catch { /* gone */ } }
+    },
     get bufferedAmount() { return ws.bufferedAmount; },
     onMessage(cb) {
       ws.on("message", (data, isBinary) => {
