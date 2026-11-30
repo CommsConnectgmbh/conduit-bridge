@@ -105,6 +105,19 @@ test("only public addresses pass the connect-time check", () => {
   }
 });
 
+test("IPv6 forms that reach loopback, LAN or reserved space are not public", () => {
+  // IPv4-compatible, site-local, 6to4 around private IPv4, discard prefix,
+  // Teredo, NAT64, zero-padded and fully written-out loopback/ULA.
+  for (const ip of ["::127.0.0.1", "::7f00:1", "::a00:1", "fec0::1", "2002:7f00:1::1", "2002:c0a8:101::1", "100::1",
+    "2001::1", "64:ff9b::7f00:1", "0:0:0:0:0:0:0:1", "0000:0000:0000:0000:0000:0000:0000:0001", "FD00:0:0:0:0:0:0:1",
+    "::ffff:7f00:1", "fe80::1%en0", "1:2:3:4:5:6:7:8:9", "2001:db8:::1"]) {
+    assert.equal(isPublicAddress(ip), false, ip);
+  }
+  for (const ip of ["2002:8efa:b94a::1", "2606:4700:4700::1111", "2a00:1450:4001:82b:0:0:0:200a", "::ffff:142.250.185.74"]) {
+    assert.ok(isPublicAddress(ip), ip);
+  }
+});
+
 test("sendPush: headers, no redirect follow, status passed through", async () => {
   const keys = vapidKeys(generateVapidPrivateKey());
   const ua = createECDH("prime256v1"); ua.generateKeys();

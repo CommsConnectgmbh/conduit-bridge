@@ -52,7 +52,7 @@ async function sendProgressive(payload, fetchImpl) {
 
 /**
  * @param {object} payload verified Alexa request
- * @param {{ skillId: string, userId: string,
+ * @param {{ skillId: string, userId: string, personId?: string,
  *           ask: (query: string, opts?: { long?: boolean }) => Promise<{ code: number, body: any }>,
  *           speaker?: { ready: () => boolean, announce: (text: string) => Promise<boolean> },
  *           handoffMs?: number, receivedAt?: number, fetchImpl?: typeof fetch, log: Function }} deps
@@ -61,7 +61,7 @@ async function sendProgressive(payload, fetchImpl) {
  *   keeps running and its answer is read aloud on the speaker later.
  * @returns {Promise<{ status: number, body: object }>}
  */
-export async function handleAlexaRequest(payload, { skillId, userId, ask, speaker, handoffMs = HANDOFF_MS, receivedAt = Date.now(), fetchImpl = fetch, log }) {
+export async function handleAlexaRequest(payload, { skillId, userId, personId, ask, speaker, handoffMs = HANDOFF_MS, receivedAt = Date.now(), fetchImpl = fetch, log }) {
   const incoming = payload?.session?.application?.applicationId || payload?.context?.System?.application?.applicationId;
   if (!skillId) return { status: 503, body: { error: "skill not configured" } };
   if (incoming !== skillId) return { status: 403, body: { error: "wrong skill" } };
@@ -76,6 +76,18 @@ export async function handleAlexaRequest(payload, { skillId, userId, ask, speake
     return { status: 200, body: speak("Der Skill ist noch nicht mit deiner Bridge verbunden. Deine Alexa-Kennung steht jetzt im Bridge-Protokoll.", true) };
   }
   if (user !== userId) return { status: 200, body: speak("Dieser Skill ist mit einem anderen Konto verbunden.", true) };
+  // Optional: only the owner's own voice. The Alexa account is shared by
+  // everyone who can talk to the Echo (household, guests, a TV), and every
+  // question runs Claude on this computer. With ALEXA_PERSON_ID set, Alexa
+  // must have recognised that voice profile (context.System.person, sent
+  // when skill personalisation is on); anything else runs nothing.
+  if (personId) {
+    const person = payload?.context?.System?.person?.personId;
+    if (person !== personId) {
+      log("warn", "alexa_person_not_recognized", { alexaPersonId: typeof person === "string" ? person.slice(0, 300) : null });
+      return { status: 200, body: speak("Ich habe deine Stimme nicht erkannt. Conduit antwortet nur seinem Besitzer.", true) };
+    }
+  }
 
   const type = payload?.request?.type;
   if (type === "LaunchRequest") return { status: 200, body: speak("Hi, was kann ich tun?", false, "Stell mir eine Frage.") };

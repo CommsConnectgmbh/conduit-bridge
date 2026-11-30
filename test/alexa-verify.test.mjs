@@ -32,7 +32,9 @@ before(() => {
 });
 
 const sign = (body, key = leafKey) => { const s = createSign("RSA-SHA256"); s.update(body); return s.sign(key, "base64"); };
-const body = (ts = new Date().toISOString()) => JSON.stringify({ version: "1.0", request: { type: "LaunchRequest", timestamp: ts } });
+let nextId = 0;
+const body = (ts = new Date().toISOString(), requestId = `amzn1.echo-api.request.test-${++nextId}`) =>
+  JSON.stringify({ version: "1.0", request: { type: "LaunchRequest", requestId, timestamp: ts } });
 const verifier = (pem, roots) => createAlexaVerifier({ fetchImpl: async () => new Response(pem), roots: roots ?? [rootPem] });
 
 test("certificate URL rules", () => {
@@ -56,6 +58,43 @@ test("tampered body, wrong key, missing signature fail", async () => {
   await assert.rejects(v({ certUrl: URL_OK, signature256: sign(b), body: b.replace("Launch", "Intent") }), /signature/);
   await assert.rejects(v({ certUrl: URL_OK, signature256: sign(b, readFileSync(join(d, "int.key"), "utf8")), body: b }), /signature/);
   await assert.rejects(v({ certUrl: URL_OK, signature256: "", body: b }), /Signature-256/);
+});
+
+test("the same signed request a second time is refused (replay)", async () => {
+  const b = body();
+  const v = verifier(chainPem);
+  await v({ certUrl: URL_OK, signature256: sign(b), body: b });
+  await assert.rejects(v({ certUrl: URL_OK, signature256: sign(b), body: b }), /replay/);
+  // Another request id from the same skill still goes through.
+  const b2 = body();
+  assert.equal((await v({ certUrl: URL_OK, signature256: sign(b2), body: b2 })).request.type, "LaunchRequest");
+});
+
+test("a request id is forgotten only after the timestamp window", async () => {
+  let t = Date.now();
+  const v = createAlexaVerifier({ fetchImpl: async () => new Response(chainPem), roots: [rootPem], now: () => t });
+  const b = body(new Date(t).toISOString(), "amzn1.echo-api.request.window");
+  await v({ certUrl: URL_OK, signature256: sign(b), body: b });
+  t += 149_000; // still inside the 150 s window: refused
+  await assert.rejects(v({ certUrl: URL_OK, signature256: sign(b), body: b }), /replay/);
+  t += 2_000; // timestamp now too old anyway
+  await assert.rejects(v({ certUrl: URL_OK, signature256: sign(b), body: b }), /timestamp/);
+});
+
+test("replay exactly at the inclusive edge of both windows is still refused", async () => {
+  let t = Date.now();
+  const v = createAlexaVerifier({ fetchImpl: async () => new Response(chainPem), roots: [rootPem], now: () => t });
+  // Timestamp at the far future edge, accepted now ...
+  const b = body(new Date(t + 150_000).toISOString(), "amzn1.echo-api.request.edge");
+  await v({ certUrl: URL_OK, signature256: sign(b), body: b });
+  // ... and still inside the timestamp window 300 s later (|now - ts| = 150 s).
+  t += 300_000;
+  await assert.rejects(v({ certUrl: URL_OK, signature256: sign(b), body: b }), /replay/);
+});
+
+test("a signed request without requestId is refused", async () => {
+  const b = JSON.stringify({ version: "1.0", request: { type: "LaunchRequest", timestamp: new Date().toISOString() } });
+  await assert.rejects(verifier(chainPem)({ certUrl: URL_OK, signature256: sign(b), body: b }), /requestId/);
 });
 
 test("old timestamp fails", async () => {
