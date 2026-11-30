@@ -279,6 +279,7 @@ Paths set in `.env.local` (`DB_DIR`, `LOG_DIR`, `PASTE_DIR`, `CONDUIT_MODELS_DIR
 | `CONDUIT_IDENTITY_PATH` | Bridge private key | `<DB_DIR>/identity.key` |
 | `CONDUIT_MODELS_DIR`, `CONDUIT_SPEECH_RUNTIME_DIR`, `CONDUIT_MODELS_URL` | Speech models, runtime, download base | `~/.conduit/models`, `~/.conduit/speech-runtime`, the GitHub releases of this repository |
 | `ALEXA_SKILL_ID`, `ALEXA_USER_ID` | Optional own Alexa skill | empty: endpoint answers 503 |
+| `ALEXA_PERSON_ID` | Optional Alexa voice profile (`amzn1.ask.person…`). Everyone who can speak to the Echo shares the Alexa account; with this set, a question runs only when Alexa recognised this voice (skill personalisation on). The id of an unrecognised speaker is logged (`alexa_person_not_recognized`). | empty: any voice on the bound account |
 | `ALEXA_SPEAKER` | Sonos player id (`RINCON_…`). An Alexa question that takes longer than Alexa waits keeps running; the answer is read aloud on this player with the bridge's German voice, which must be installed. A room name is not accepted as binding: the bridge then stays off and logs the ids of the players in that room (`alexa_speaker_needs_player_id`, voice speaker first). | empty: off |
 | `ALEXA_SPEAKER_VOLUME`, `ALEXA_SPEAKER_VOICE` | Volume of the clip (1-100), voice id | `40`, the first German voice |
 | `ALEXA_TASK_TIMEOUT_MS` | How long a question handed to the speaker may run | 600000 |

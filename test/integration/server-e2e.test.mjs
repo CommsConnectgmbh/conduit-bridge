@@ -217,6 +217,17 @@ test("a device revoked after minting a pairing code cannot pair again with that 
   const rowX = devs.body.devices.find((d) => d.id === px.hello.device_id);
   assert.equal(rowX.revoked, true);
   assert.equal(rowX.pairedVia, "localhost");
+  // A device that disconnects itself gets the answer before its session ends.
+  const y = await generateKeyPair();
+  const py = await pair(y, await loopCode(), "y");
+  const yClosed = new Promise((res) => py.session.on("close", res));
+  const self = await call(py.session, "DELETE", `/api/e2e/devices/${py.hello.device_id}`);
+  assert.equal(self.head.status, 200);
+  assert.equal(self.body.revoked, true);
+  await yClosed;
+  // And it cannot reconnect with its key.
+  const c = open(); await c.ready;
+  await assert.rejects(connect({ transport: c.transport, host: HOST, device: y, bridgeKey, hello: { v: 1, client: "web", label: "y" }, options: { handshakeTimeoutMs: 1500 } }));
   await po.session.goaway();
 });
 

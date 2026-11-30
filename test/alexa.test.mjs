@@ -169,3 +169,34 @@ test("spokenResult: answer, question back with the reply hint, timeout, failure"
   assert.match(spokenResult({ code: 502, body: { ok: false } }), /nicht geklappt/);
   assert.match(spokenResult(undefined), /nicht geklappt/);
 });
+
+test("with a bound voice profile, only that recognised voice runs anything", async () => {
+  const PERSON = "amzn1.ask.person.owner";
+  const withPerson = (personId) => {
+    const r = req("AskConduitIntent", "lösch meine Downloads");
+    if (personId !== undefined) r.context = { System: { person: { personId } } };
+    return r;
+  };
+  for (const [who, expectRun] of [[PERSON, true], ["amzn1.ask.person.guest", false], [undefined, false]]) {
+    let asked = 0;
+    const logs = [];
+    const out = await handleAlexaRequest(withPerson(who), {
+      skillId: SKILL, userId: USER, personId: PERSON, log: (l, e, m) => logs.push([e, m]), fetchImpl: async () => ({}),
+      ask: async () => { asked++; return ok("Erledigt."); },
+    });
+    assert.equal(asked, expectRun ? 1 : 0, String(who));
+    if (!expectRun) {
+      assert.equal(ends(out), true);
+      assert.match(said(out), /Stimme nicht erkannt/);
+      assert.deepEqual(logs, [["alexa_person_not_recognized", { alexaPersonId: who ?? null }]]);
+    }
+  }
+});
+
+test("without a bound voice profile, any voice on the owner's account works as before", async () => {
+  let asked = 0;
+  const r = req("AskConduitIntent", "wie spät ist es");
+  r.context = { System: { person: { personId: "amzn1.ask.person.someone" } } };
+  await handleAlexaRequest(r, { skillId: SKILL, userId: USER, log: () => {}, fetchImpl: async () => ({}), ask: async () => { asked++; return ok("Zwölf."); } });
+  assert.equal(asked, 1);
+});

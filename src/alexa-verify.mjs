@@ -13,6 +13,10 @@
 //   3. Signature-256 header: RSA-SHA256 over the raw request body, verified
 //      with the leaf's public key.
 //   4. request.timestamp within 150 seconds of now.
+//   5. request.requestId not seen before within that window. Cloudflare
+//      terminates TLS for the tunnel, so whoever sits there could otherwise
+//      send a captured, correctly signed request a second time and run the
+//      same command again on this computer.
 // Fail closed on everything; cache certificate chains by URL.
 
 import { X509Certificate, createVerify } from "node:crypto";
@@ -22,6 +26,10 @@ export const MAX_SKEW_MS = 150_000;
 const CERT_HOST = "s3.amazonaws.com";
 const SAN_REQUIRED = "echo-api.amazon.com";
 const CHAIN_CACHE_MAX = 16;
+// Request ids remembered for the replay check. Only requests with a valid
+// Amazon signature get this far, so the limit is never reached in practice;
+// should it be, the request is refused rather than an id forgotten early.
+const SEEN_MAX = 10_000;
 
 export class AlexaVerifyError extends Error {
   constructor(message) {
@@ -54,6 +62,18 @@ function splitPem(pem) {
 export function createAlexaVerifier({ fetchImpl = fetch, roots = rootCertificates, now = Date.now } = {}) {
   const trust = roots.map((pem) => new X509Certificate(pem));
   const cache = new Map();
+  /** requestId -> until when it counts as seen (ms) */
+  const seen = new Map();
+
+  function firstUse(requestId) {
+    const t = now();
+    for (const [id, until] of seen) { if (until <= t) seen.delete(id); else break; }
+    if (seen.has(requestId)) return false;
+    if (seen.size >= SEEN_MAX) throw new AlexaVerifyError("too many requests in the replay window");
+    // Twice the skew: a timestamp may lie MAX_SKEW_MS ahead of or behind now.
+    seen.set(requestId, t + 2 * MAX_SKEW_MS);
+    return true;
+  }
 
   function checkChain(chain) {
     const t = now();
@@ -106,6 +126,9 @@ export function createAlexaVerifier({ fetchImpl = fetch, roots = rootCertificate
     try { payload = JSON.parse(raw.toString("utf8")); } catch { throw new AlexaVerifyError("body is not JSON"); }
     const ts = Date.parse(payload?.request?.timestamp || "");
     if (!Number.isFinite(ts) || Math.abs(now() - ts) > MAX_SKEW_MS) throw new AlexaVerifyError("request timestamp out of range");
+    const requestId = payload?.request?.requestId;
+    if (typeof requestId !== "string" || !requestId || requestId.length > 512) throw new AlexaVerifyError("missing requestId");
+    if (!firstUse(requestId)) throw new AlexaVerifyError("request was already received (replay)");
     return payload;
   };
 }

@@ -140,6 +140,31 @@ export function endpointUrl(raw) {
   return u;
 }
 
+const v4From = (hi, lo) => `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+
+/** The eight 16-bit groups of an IPv6 address (with "::" and a trailing IPv4 part), or null. */
+function ipv6Groups(ip) {
+  let s = String(ip).toLowerCase();
+  const zone = s.indexOf("%");
+  if (zone >= 0) s = s.slice(0, zone);
+  const tail = s.match(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (tail) {
+    const b = tail.slice(1).map(Number);
+    if (b.some((x) => x > 255)) return null;
+    s = s.slice(0, tail.index) + `${((b[0] << 8) | b[1]).toString(16)}:${((b[2] << 8) | b[3]).toString(16)}`;
+  }
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const part = (x) => (x ? x.split(":") : []);
+  const head = part(halves[0]);
+  const rest = halves.length === 2 ? part(halves[1]) : [];
+  const fill = halves.length === 2 ? 8 - head.length - rest.length : 0;
+  if (fill < 0 || (halves.length === 1 && head.length !== 8)) return null;
+  const all = [...head, ...Array(fill).fill("0"), ...rest];
+  if (all.length !== 8 || all.some((x) => !/^[0-9a-f]{1,4}$/.test(x))) return null;
+  return all.map((x) => parseInt(x, 16));
+}
+
 /** Private, loopback, link-local, multicast, reserved, documentation ranges. */
 export function isPublicAddress(ip) {
   const v = isIP(ip);
@@ -155,16 +180,20 @@ export function isPublicAddress(ip) {
     return true;
   }
   if (v === 6) {
-    const s = ip.toLowerCase();
-    if (s === "::" || s === "::1") return false;
-    const mapped = s.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (mapped) return isPublicAddress(mapped[1]);
-    if (/^::ffff:/.test(s) || /^64:ff9b:/.test(s)) return false;
-    const first = parseInt(s.split(":")[0] || "0", 16);
-    if ((first & 0xfe00) === 0xfc00) return false; // fc00::/7 unique local
-    if ((first & 0xffc0) === 0xfe80) return false; // fe80::/10 link local
-    if ((first & 0xff00) === 0xff00) return false; // multicast
-    if (s.startsWith("2001:db8:") || s.startsWith("2001:db8::")) return false;
+    const g = ipv6Groups(ip);
+    if (!g) return false;
+    // IPv4-mapped (::ffff:a.b.c.d): judged as the IPv4 address it is.
+    if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) return isPublicAddress(v4From(g[6], g[7]));
+    // Only global unicast (2000::/3). Everything else, including ::/96
+    // IPv4-compatible forms (::127.0.0.1), deprecated site-local fec0::/10,
+    // unique local, link local, multicast and the discard prefix 100::/64,
+    // is not a push service or calendar host.
+    if ((g[0] & 0xe000) !== 0x2000) return false;
+    if (g[0] === 0x2001 && g[1] === 0x0db8) return false; // documentation
+    if (g[0] === 0x2001 && g[1] === 0x0000) return false; // Teredo tunnels
+    if (g[0] === 0x2001 && g[1] < 0x0200) return false;   // IETF protocol assignments (2001::/23)
+    // 6to4 (2002::/16) carries an IPv4 address in the next 32 bits.
+    if (g[0] === 0x2002) return isPublicAddress(v4From(g[1], g[2]));
     return true;
   }
   return false;

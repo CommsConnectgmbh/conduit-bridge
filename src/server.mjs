@@ -832,6 +832,10 @@ const ALEXA_SKILL_ID = (process.env.ALEXA_SKILL_ID || "").trim();
 // The Alexa account (amzn1.ask.account…) allowed to use the skill. Until it is
 // set, verified requests of the own skill only log the caller's id (alexa.mjs).
 const ALEXA_USER_ID = (process.env.ALEXA_USER_ID || "").trim();
+// Optional: the owner's Alexa voice profile (amzn1.ask.person…). When set, a
+// question runs only if Alexa recognised that voice; the id of an
+// unrecognised or other speaker is logged (alexa_person_not_recognized).
+const ALEXA_PERSON_ID = (process.env.ALEXA_PERSON_ID || "").trim();
 const ALEXA_MAX_BODY = 64 * 1024;
 const verifyAlexa = createAlexaVerifier();
 
@@ -904,7 +908,7 @@ async function handleAlexaHttp(req, res) {
     return reply(400, { error: "signature verification failed" });
   }
   const out = await handleAlexaRequest(payload, {
-    skillId: ALEXA_SKILL_ID, userId: ALEXA_USER_ID, ask: askAlexa, speaker: alexaSpeaker || undefined, receivedAt, log,
+    skillId: ALEXA_SKILL_ID, userId: ALEXA_USER_ID, personId: ALEXA_PERSON_ID || undefined, ask: askAlexa, speaker: alexaSpeaker || undefined, receivedAt, log,
   });
   return reply(out.status, out.body);
 }
@@ -1189,7 +1193,13 @@ async function handleApi(req, res, u, auth) {
     if (dm && req.method === "DELETE") {
       const target = listE2eDevices(email).find((r) => r.device_id === dm[1]);
       const revoked = revokeE2eDevice(dm[1], email);
-      if (target && revoked) e2e.kickDevice(target.pubkey);
+      if (target && revoked) {
+        // A device that disconnects itself gets its answer first: ending the
+        // session right away dropped the reply, so the app could not tell a
+        // done revocation from a failed one.
+        if (target.device_id === auth.deviceId) setTimeout(() => e2e.kickDevice(target.pubkey), 300).unref?.();
+        else e2e.kickDevice(target.pubkey);
+      }
       // Codes the device minted before it was revoked must not bring it back.
       const codesDropped = target ? revokeCodesIssuedBy(`device:${target.device_id}`) : 0;
       log("info", "e2e_device_revoked", { device: dm[1], by: auth.deviceId, revoked, codesDropped });
