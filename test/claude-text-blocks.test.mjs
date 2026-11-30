@@ -32,13 +32,13 @@ const toolResult = (id) => ({ type: "user", message: { content: [{ type: "tool_r
 // Text -> tool -> text, as in the screenshot: the deltas split mid-word and
 // at a space, and the full assistant messages repeat the streamed text.
 const screenshot = [
-  start(0), delta(0, "Deploys laufen über `roloff-frei"), delta(0, "gabe`"), delta(0, "."),
-  start(1, "tool_use"), assistant(text("Deploys laufen über `roloff-freigabe`."), tool("t1")), toolResult("t1"),
-  start(0), delta(0, "Ich schau "), delta(0, "nach."),
-  start(1, "tool_use"), assistant(text("Ich schau nach."), tool("t2")), toolResult("t2"),
-  start(0), delta(0, "Ein Merge rollt aus."), assistant(text("Ein Merge rollt aus.")),
+  start(0), delta(0, "Deploys go through the `release-ga"), delta(0, "te`"), delta(0, "."),
+  start(1, "tool_use"), assistant(text("Deploys go through the `release-gate`."), tool("t1")), toolResult("t1"),
+  start(0), delta(0, "Let me "), delta(0, "check."),
+  start(1, "tool_use"), assistant(text("Let me check."), tool("t2")), toolResult("t2"),
+  start(0), delta(0, "A merge is rolling out."), assistant(text("A merge is rolling out.")),
 ];
-const screenshotText = "Deploys laufen über `roloff-freigabe`.\n\nIch schau nach.\n\nEin Merge rollt aus.";
+const screenshotText = "Deploys go through the `release-gate`.\n\nLet me check.\n\nA merge is rolling out.";
 
 const skipWin = { skip: process.platform === "win32" && "the fake CLI is a script, not an executable, on Windows" };
 
@@ -73,7 +73,7 @@ test("warm: text -> tool -> text streams as paragraphs, deltas untouched", skipW
   const [chunks] = await warmTurns([screenshot]);
   assert.equal(chunks.join(""), screenshotText);
   assert.deepEqual(chunks, [
-    "Deploys laufen über `roloff-frei", "gabe`", ".", "\n\nIch schau ", "nach.", "\n\nEin Merge rollt aus.",
+    "Deploys go through the `release-ga", "te`", ".", "\n\nLet me ", "check.", "\n\nA merge is rolling out.",
   ]);
 });
 
@@ -94,9 +94,9 @@ test("warm: fallback without deltas separates blocks and skips empty ones", skip
 });
 
 test("warm: a new turn starts without a leading paragraph break", skipWin, async () => {
-  const [a, b] = await warmTurns([screenshot, [start(0), delta(0, "Zweiter Turn.")]]);
+  const [a, b] = await warmTurns([screenshot, [start(0), delta(0, "Second turn.")]]);
   assert.equal(a.join(""), screenshotText);
-  assert.deepEqual(b, ["Zweiter Turn."]);
+  assert.deepEqual(b, ["Second turn."]);
 });
 
 test("one-shot CLAUDE.readEvent: one paragraph per text block, no duplicates", () => {
