@@ -131,6 +131,27 @@ test("a revoked device cannot open new channels on a session that is still open"
   await session.goaway();
 });
 
+test("a chat channel opened before a revocation carries no further message", async () => {
+  const t = wsTransport(); await t.ready;
+  const { session } = await connect({ transport: t, host: HOST, device, bridgeKey: identity.publicKey, hello: {} });
+  const key = Buffer.from(device.publicKey).toString("hex");
+  const ch = await session.open(KIND.CHAT, { sid: "abcdef12345" });
+  const echoes = [];
+  const r = new MessageReader({ maxBytes: 1e6, onMessage: (m) => echoes.push(JSON.parse(Buffer.from(m))) });
+  ch.on("data", (p) => r.push(p));
+  const send = (o) => ch.write(encodeMessage(new TextEncoder().encode(JSON.stringify(o))));
+  await send({ type: "prompt", content: "before" });
+  for (let i = 0; i < 100 && echoes.length < 1; i++) await new Promise((res) => setTimeout(res, 10));
+  assert.equal(echoes.length, 1);
+  devices.get(key).revoked_at = Date.now(); // revoked, session not ended yet
+  const closed = new Promise((res) => ch.on("close", res));
+  await send({ type: "prompt", content: "after" });
+  assert.equal((await closed).reason, "revoked");
+  assert.deepEqual(echoes.map((e) => e.echo.content), ["before"]);
+  devices.get(key).revoked_at = null; // restore for the following tests
+  await session.goaway();
+});
+
 test("revoking a device ends its live sessions and blocks reconnects", async () => {
   const t = wsTransport(); await t.ready;
   const { session } = await connect({ transport: t, host: HOST, device, bridgeKey: identity.publicKey, hello: {} });

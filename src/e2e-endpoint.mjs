@@ -137,7 +137,9 @@ export function createE2eEndpoint(deps) {
         deps.log("error", "e2e_rpc_failed", { device: device.device_id, err: String(e?.message || e).slice(0, 120) });
         ch.close(CLOSE.ERROR, "internal error");
       });
-      if (ch.kind === KIND.CHAT) return serveChat(ch, auth, () => transport.lastRxAt);
+      // A chat channel is long-lived: each message re-checks the device too,
+      // so a channel opened before a revocation carries no further prompt.
+      if (ch.kind === KIND.CHAT) return serveChat(ch, auth, () => transport.lastRxAt, () => { const d = deps.devices.get(key); return !!d && !d.revoked_at; });
       ch.close(CLOSE.REFUSED, "unsupported channel kind");
     });
   }
@@ -223,9 +225,9 @@ export function createE2eEndpoint(deps) {
 
   // ── chat: the existing socket handler on a channel ─────────────────────────
 
-  function serveChat(ch, auth, peerActiveAt) {
+  function serveChat(ch, auth, peerActiveAt, allowed) {
     const sid = String(ch.params.sid || "");
-    const ws = new ChannelSocket(ch, { ...auth, sid }, peerActiveAt);
+    const ws = new ChannelSocket(ch, { ...auth, sid }, peerActiveAt, allowed);
     if (!/^[A-Za-z0-9_-]{8,100}$/.test(sid) || !deps.handleChat(ws, sid)) {
       ch.close(CLOSE.REFUSED, "session refused");
     }
@@ -331,14 +333,24 @@ export class ChannelSocket {
   isAlive = true;
   lastTrafficAt = Date.now();
 
-  /** @param {() => number} [peerActiveAt] when the session last heard from the device */
-  constructor(ch, auth, peerActiveAt = null) {
+  /**
+   * @param {() => number} [peerActiveAt] when the session last heard from the device
+   * @param {() => boolean} [allowed] checked before each message; false = the
+   *   device is no longer accepted, the message is dropped and the channel closed
+   */
+  constructor(ch, auth, peerActiveAt = null, allowed = null) {
     this.#ch = ch;
     this.auth = auth;
     this.#peerActiveAt = peerActiveAt;
     const reader = new MessageReader({
       maxBytes: LIMITS.chatMessageBytes,
       onMessage: (m) => {
+        if (this.#closed) return;
+        if (allowed) {
+          let ok = false;
+          try { ok = allowed() === true; } catch { ok = false; }
+          if (!ok) { this.#ch.close(CLOSE.REFUSED, "revoked").catch?.(() => {}); this.#fireClose(); return; }
+        }
         this.lastTrafficAt = Date.now();
         const buf = Buffer.from(m);
         for (const cb of this.#listeners.message) cb(buf, false);
