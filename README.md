@@ -60,7 +60,11 @@ Optional speech recognition and synthesis run on your computer:
 
 Models and pronunciation files are downloaded on demand and pinned by SHA-256. Native runtime dependencies use exact versions and integrity hashes from the signed bridge package. Speech support depends on the operating system and CPU architecture; see [speech-runtime.mjs](src/speech-runtime.mjs).
 
-Set `CONDUIT_STT_URL` to a local whisper.cpp inference endpoint, such as `http://127.0.0.1:8088/inference`, to use it for recognition without installing Parakeet. The bridge accepts HTTP on loopback only and falls back to Parakeet if the request fails and Parakeet is installed. Optionally set `CONDUIT_STT_WORDS_FILE` to a UTF-8 file with one vocabulary term per line. Blank lines and lines beginning with `#` are ignored, and the prompt uses the first 700 characters of the comma-separated terms.
+To use whisper.cpp for German recognition, set `CONDUIT_STT_SERVER` to the absolute path of a readable, executable `whisper-server` (for example, Homebrew's `/opt/homebrew/bin/whisper-server` on Apple silicon). Set `CONDUIT_STT_MODEL` to the absolute path of a readable Whisper model. Optionally set `CONDUIT_STT_VAD_MODEL` to the absolute path of a readable voice activity detection model.
+
+The bridge preloads the model by starting its own server on a random loopback port and checks the connection belongs to that process before sending audio. The server must emit its listening message through stdout. This setup was tested with Homebrew whisper.cpp 1.9.5 on macOS. While Whisper starts or restarts, or when inference fails, the bridge uses Parakeet if installed. With the Whisper settings unset or invalid, Parakeet is the default.
+
+Set `CONDUIT_STT_WORDS_FILE` to a UTF-8 file with one vocabulary term per line to give Whisper a vocabulary prompt. Blank lines and lines beginning with `#` are ignored, and the prompt uses the first 700 characters of the comma-separated terms.
 
 The parity tools compare pronunciation against the Python originals. The [German results](tools/parity-de/PARITY.md) document Unicode differences and deliberate reading changes. English checks are in [tools/parity-en](tools/parity-en).
 
