@@ -1,5 +1,5 @@
-// Local speech for the app: speech to text with Parakeet, text to speech with
-// Kokoro voices, everything on this computer.
+// Local speech for the app: recognition with Parakeet or whisper.cpp and
+// synthesis with Kokoro voices, everything on this computer.
 //
 // Nothing is installed until the user asks for a model. Installing one brings
 // what it needs along: the native runtime (speech-runtime.mjs) and, for a
@@ -15,6 +15,7 @@ import {
 } from "./speech-models.mjs";
 import { support, isRuntimeInstalled, installRuntime, loadRuntime, removeRuntime } from "./speech-runtime.mjs";
 import { createStt } from "./speech-stt.mjs";
+import { createWhisperStt } from "./speech-stt-whisper.mjs";
 import { createKokoro, loadVocab, loadVoices, tokenize, SAMPLE_RATE, MAX_PHONEMES } from "./speech-kokoro.mjs";
 import { parseWav, encodeWav } from "./speech-wav.mjs";
 import { createPhonemizer } from "./speech-espeak.mjs";
@@ -73,6 +74,9 @@ export function segmentPhonemes(ps) {
  */
 export function createSpeechService({ log = () => {}, threads } = {}) {
   const nThreads = threads ?? Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)));
+  const whisper = createWhisperStt({
+    url: process.env.CONDUIT_STT_URL, wordsFile: process.env.CONDUIT_STT_WORDS_FILE, log,
+  });
   const installs = new Map(); // id -> { done, total, error }
   let espeak = null;          // { ph, data } lazily
   let stt = null;
@@ -90,7 +94,10 @@ export function createSpeechService({ log = () => {}, threads } = {}) {
       available: supported && (!loaded || !!mod),
       reason: !supported ? `${what} is not available for ${support.platform}` : loaded && !mod ? loaded.error : null,
     });
-    return { stt: part(support.stt, loaded?.sherpa, "speech recognition"), tts: part(support.tts, loaded?.ort, "voice output") };
+    return {
+      stt: whisper ? { available: true, reason: null } : part(support.stt, loaded?.sherpa, "speech recognition"),
+      tts: part(support.tts, loaded?.ort, "voice output"),
+    };
   }
 
   function status() {
@@ -111,6 +118,7 @@ export function createSpeechService({ log = () => {}, threads } = {}) {
       stt: rt?.sherpa ? [...new Set(modelsOf("stt").filter(usable).flatMap((m) => m.langs))] : [],
       tts: rt?.ort ? [...new Set(modelsOf("tts").filter(usable).flatMap((m) => m.langs))] : [],
     };
+    if (whisper && !ready.stt.includes("de")) ready.stt.push("de");
     const voices = rt?.ort
       ? modelsOf("tts").filter(usable).flatMap((m) => m.voices.map((v) => ({ id: v.id, lang: m.langs[0], name: v.name })))
       : [];
@@ -163,12 +171,21 @@ export function createSpeechService({ log = () => {}, threads } = {}) {
   // ── speech to text ─────────────────────────────────────────────────────────
 
   async function transcribe(wav) {
+    let audio;
+    if (whisper) {
+      audio = parseRecording(wav);
+      try {
+        const r = await whisper(wav);
+        return { text: r.text, ms: r.ms, seconds: audio.seconds };
+      } catch {
+        log("warn", "speech_whisper_failed", {});
+      }
+    }
+
     const rt = loadRuntime();
     const m = modelsOf("stt").find(usable);
     if (!m || !rt.sherpa) throw new SpeechError(409, "speech recognition is not installed");
-    let audio;
-    try { audio = parseWav(wav, { maxSeconds: LIMITS.sttSeconds }); }
-    catch (e) { throw new SpeechError(400, String(e?.message || e)); }
+    audio ??= parseRecording(wav);
     stt ??= createStt({
       files: {
         encoder: modelPath(m.id, "encoder.int8.onnx"), decoder: modelPath(m.id, "decoder.int8.onnx"),
@@ -178,6 +195,11 @@ export function createSpeechService({ log = () => {}, threads } = {}) {
     });
     const r = await stt.transcribe(audio.samples, audio.sampleRate);
     return { text: r.text, ms: r.ms, seconds: audio.seconds };
+  }
+
+  function parseRecording(wav) {
+    try { return parseWav(wav, { maxSeconds: LIMITS.sttSeconds }); }
+    catch (e) { throw new SpeechError(400, String(e?.message || e)); }
   }
 
   // ── text to speech ─────────────────────────────────────────────────────────
