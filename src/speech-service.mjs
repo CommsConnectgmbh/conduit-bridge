@@ -70,12 +70,18 @@ export function segmentPhonemes(ps) {
 }
 
 /**
- * @param {{ log?: Function, threads?: number }} [opts]
+ * @param {{ log?: Function, threads?: number,
+ *           whisperTimeouts?: { startupMs?: number, inferenceMs?: number, restartMs?: number } }} [opts]
  */
-export function createSpeechService({ log = () => {}, threads } = {}) {
+export function createSpeechService({ log = () => {}, threads, whisperTimeouts } = {}) {
   const nThreads = threads ?? Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)));
   const whisper = createWhisperStt({
-    url: process.env.CONDUIT_STT_URL, wordsFile: process.env.CONDUIT_STT_WORDS_FILE, log,
+    server: process.env.CONDUIT_STT_SERVER,
+    model: process.env.CONDUIT_STT_MODEL,
+    vadModel: process.env.CONDUIT_STT_VAD_MODEL,
+    wordsFile: process.env.CONDUIT_STT_WORDS_FILE,
+    timeouts: whisperTimeouts,
+    log,
   });
   const installs = new Map(); // id -> { done, total, error }
   let espeak = null;          // { ph, data } lazily
@@ -118,7 +124,7 @@ export function createSpeechService({ log = () => {}, threads } = {}) {
       stt: rt?.sherpa ? [...new Set(modelsOf("stt").filter(usable).flatMap((m) => m.langs))] : [],
       tts: rt?.ort ? [...new Set(modelsOf("tts").filter(usable).flatMap((m) => m.langs))] : [],
     };
-    if (whisper && !ready.stt.includes("de")) ready.stt.push("de");
+    if (whisper?.ready() && !ready.stt.includes("de")) ready.stt.push("de");
     const voices = rt?.ort
       ? modelsOf("tts").filter(usable).flatMap((m) => m.voices.map((v) => ({ id: v.id, lang: m.langs[0], name: v.name })))
       : [];
@@ -172,11 +178,11 @@ export function createSpeechService({ log = () => {}, threads } = {}) {
 
   async function transcribe(wav) {
     let audio;
-    if (whisper) {
+    if (whisper?.ready()) {
       audio = parseRecording(wav);
       try {
-        const r = await whisper(wav);
-        return { text: r.text, ms: r.ms, seconds: audio.seconds };
+        const r = await whisper.transcribe(wav);
+        if (r) return { text: r.text, ms: r.ms, seconds: audio.seconds };
       } catch {
         log("warn", "speech_whisper_failed", {});
       }
@@ -310,6 +316,7 @@ export function createSpeechService({ log = () => {}, threads } = {}) {
   }
 
   function close() {
+    whisper?.close();
     stt?.unload();
     for (const v of voicesByModel.values()) { clearTimeout(v.timer); v.kokoro.release(); }
     voicesByModel.clear();
