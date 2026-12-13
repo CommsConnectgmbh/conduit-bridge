@@ -227,6 +227,18 @@ test("Whisper filters only whole unwanted transcripts", UNIX, async (t) => {
   assert.deepEqual(logs, []);
 });
 
+test("with voice activity detection short phrases are speech", UNIX, async (t) => {
+  const { config, setMode } = await fixture(t);
+  const vadModel = join(root, "vad.bin");
+  await writeFile(vadModel, "vad");
+  const { svc } = speech(t, { ...config, CONDUIT_STT_VAD_MODEL: vadModel });
+  await ready(svc);
+  for (const [input, expected] of [["Amen.", "Amen."], ["Vielen Dank!", "Vielen Dank!"], ["[Musik]", ""]]) {
+    await setMode("text", input);
+    assert.equal((await svc.transcribe(wav)).text, expected, input);
+  }
+});
+
 test("Whisper rejects redirects, oversized responses and non-200 responses", UNIX, async (t) => {
   const { config, setMode, requests } = await fixture(t, "status", "307");
   const { svc, logs } = speech(t, config);

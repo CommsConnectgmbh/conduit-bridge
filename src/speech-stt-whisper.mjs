@@ -30,10 +30,14 @@ async function loadPrompt(path, log) {
   }
 }
 
-function cleanTranscript(body, prompt) {
+// Without voice activity detection whisper invents these for noise; with it
+// they are what the user said.
+const PHRASES = /^(?:amen|vielen dank)[.!?…]*$/iu;
+
+function cleanTranscript(body, prompt, vad) {
   const text = body.replace(/\s+/gu, " ").trim();
   if (!/[\p{L}\p{N}]/u.test(text) || ANNOTATIONS.test(text)
-    || /^(?:amen|vielen dank)[.!?…]*$/iu.test(text) || CREDITS.test(text)) return "";
+    || (!vad && PHRASES.test(text)) || CREDITS.test(text)) return "";
   const words = (value) => value.normalize("NFC").toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) || [];
   const promptWords = words(prompt);
   return promptWords.length >= 4 && words(text).join(" ") === promptWords.join(" ") ? "" : text;
@@ -264,7 +268,7 @@ export function createWhisperStt({
       verified = true;
       const body = await infer(socket, wav, prompt, signal);
       delay = restartMs;
-      return { text: cleanTranscript(body, prompt), ms: Date.now() - started };
+      return { text: cleanTranscript(body, prompt, !!vadModel), ms: Date.now() - started };
     } catch (error) {
       if ((!verified || timeout.aborted) && !worker.abort.signal.aborted) stop(worker);
       throw error;
