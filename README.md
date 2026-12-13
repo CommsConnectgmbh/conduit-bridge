@@ -60,6 +60,8 @@ Optional speech recognition and synthesis run on your computer:
 
 Models and pronunciation files are downloaded on demand and pinned by SHA-256. Native runtime dependencies use exact versions and integrity hashes from the signed bridge package. Speech support depends on the operating system and CPU architecture; see [speech-runtime.mjs](src/speech-runtime.mjs).
 
+Set `CONDUIT_STT_URL` to a local whisper.cpp inference endpoint, such as `http://127.0.0.1:8088/inference`, to use it for recognition without installing Parakeet. The bridge accepts HTTP on loopback only and falls back to Parakeet if the request fails and Parakeet is installed. Optionally set `CONDUIT_STT_WORDS_FILE` to a UTF-8 file with one vocabulary term per line. Blank lines and lines beginning with `#` are ignored, and the prompt uses the first 700 characters of the comma-separated terms.
+
 The parity tools compare pronunciation against the Python originals. The [German results](tools/parity-de/PARITY.md) document Unicode differences and deliberate reading changes. English checks are in [tools/parity-en](tools/parity-en).
 
 ## Feedback
