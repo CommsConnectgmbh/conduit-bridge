@@ -28,7 +28,7 @@ export of the English pronunciation data, are reproducible from the scripts in
 
 | Package | Use | Licence |
 |---|---|---|
-| ws 8.18.0 | WebSocket server | MIT |
+| ws 8.23.2 | WebSocket server | MIT |
 | qrcode 1.5.4 | pairing QR code | MIT |
 | sherpa-onnx-node 1.13.8 (k2-fsa/sherpa-onnx), installed on demand | speech recognition runtime | Apache-2.0; its native library statically links eSpeak NG (GPL-3.0-or-later) |
 | onnxruntime-node 1.30.0 (Microsoft), installed on demand | voice runtime | MIT |
