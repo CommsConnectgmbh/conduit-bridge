@@ -1520,9 +1520,11 @@ async function handleApi(req, res, u, auth) {
       const empty = !r.changes && sessionOwner(sid) === null && kvGet(marker) === "1"
         && ownsScoutReservation(sid, email);
       if (!r.changes && !empty) {
-        // Don't let a late account check bind a just-discarded draft.
-        if (sessionOwner(sid) === null && kvGet(marker) === null &&
-            scoutChecks.has(JSON.stringify([email, sid]))) kvSet(marker, "deleted");
+        // A DELETE can overtake even the first access request. Tombstone
+        // only this principal's unclaimed ID, not another user's UUID.
+        if (isUuid(sid) && sessionOwner(sid) === null && kvGet(marker) === null) {
+          kvSet(discardedDraftKey(sid, email), "1");
+        }
         return json(res, 404, { ok: false, error: "not found" });
       }
       // A deleted regular chat cannot later be adopted as a Scout either.
@@ -2553,6 +2555,9 @@ const scoutChecks = new Map();
 function reservationOwner(sid, email) {
   return createHash("sha256").update(JSON.stringify([sid, email])).digest("hex");
 }
+function discardedDraftKey(sid, email) {
+  return "scout.discarded.v1:" + reservationOwner(sid, email);
+}
 function ownsScoutReservation(sid, email) {
   return kvGet("scout.principal.v1:" + sid) === reservationOwner(sid, email);
 }
@@ -2560,6 +2565,7 @@ function scoutAccessFor(engine,sid,email) {
   const marker = "scout.v1:" + sid;
   const key = "scout.owner.v1:" + sid;
   function eligible() {
+    if (kvGet(discardedDraftKey(sid, email)) !== null) return false;
     const existing = sessionOwner(sid);
     const marked = kvGet(marker);
     if (marked !== null) return marked === "1" && ownsScoutReservation(sid, email) && !!kvGet(key) && (existing === null || existing === email);
@@ -3156,7 +3162,8 @@ function handleSocket(ws) {
       // Keep the restriction even if that client no longer has the local ID.
       const scoutKey = "scout.v1:" + sid;
       const marker = kvGet(scoutKey);
-      if (marker === "deleted" || (marker === "1" && !ownsScoutReservation(sid, email))) {
+      if (marker === "deleted" || (marker === "1" && !ownsScoutReservation(sid, email)) ||
+          kvGet(discardedDraftKey(sid, email)) !== null) {
         send({ type:"error", assistantMessageId:msg.assistantMessageId, message:"This chat was deleted." });
         return;
       }

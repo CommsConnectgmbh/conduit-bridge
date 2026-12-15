@@ -408,6 +408,27 @@ createInterface({input:process.stdin}).on("line",line=>{
     const del=async id=>(await c.call("DELETE","/api/sessions/"+id)).body;
     assert.equal((await del(normalId)).ok,true);
     assert.equal(await access(normalId),false);
+    // Hold back the very first access call until after DELETE has finished.
+    const lateId = crypto.randomUUID();
+    const late = await pairedClient(lateId);
+    try {
+      const delayedAccess = () => late.call("GET","/api/scout/access?sid="+lateId);
+      assert.equal((await del(lateId)).error,"not found");
+      assert.equal((await delayedAccess()).body.business,false);
+      await late.prompt("lateDeleted","ok",guard);
+      const rejected = await late.waitFor(isTerminal("a-lateDeleted"),"discarded before first access");
+      assert.equal(rejected.type,"error");
+      assert.match(rejected.message,/deleted/);
+      assert.ok(!(await sessions()).some(row => row.id === lateId));
+    } finally {await late.close();}
+    const freshId = crypto.randomUUID();
+    assert.equal(await access(freshId),true);
+    const fresh = await pairedClient(freshId);
+    try {
+      await fresh.prompt("newAfterDelete","ok",guard);
+      assert.equal((await fresh.waitFor(isTerminal("a-newAfterDelete"),"fresh after delete")).type,"done");
+    } finally {await fresh.close();}
+    assert.equal((await del(freshId)).ok,true);
     const emptyId = crypto.randomUUID();
     assert.equal(await access(emptyId),true);
     assert.ok(!(await sessions()).some(row => row.id === emptyId));
