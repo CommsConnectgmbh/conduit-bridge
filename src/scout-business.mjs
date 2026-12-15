@@ -48,17 +48,31 @@ function hookPolicy(env) {
   return {home, pins};
 }
 
+// Do not inject a workstation's private context into a paired chat. Only
+// explicitly identified context hooks may be suppressed. Never change CLI
+// trust or write its config. Other hooks must be pinned pre-tool safeguards.
+function contextFlags(policy) {
+  const keys = policy.pins.filter(p => p.excludeContext === true).map(p => {
+    if (!["sessionStart","userPromptSubmit"].includes(p.event) || !p.key) throw Error("invalid context hook");
+    return JSON.stringify(p.key) + "={enabled=false}";
+  });
+  return keys.length ? ["-c", "hooks.state={" + keys.join(",") + "}"] : [];
+}
+
 function approvedHooks(result, policy) {
   const [entry] = result.data;
   if (result.data.length !== 1 || entry.errors.length || entry.warnings.length ||
       !Array.isArray(entry.hooks) || entry.hooks.length !== policy.pins.length) return false;
   const remaining = policy.pins.slice();
   return entry.hooks.every(h => {
-    if (!h.enabled || h.source !== "user" || h.sourcePath !== join(policy.home,"hooks.json") ||
+    if (h.source !== "user" || h.sourcePath !== join(policy.home,"hooks.json") ||
         h.trustStatus !== "trusted" || h.handlerType !== "command" || !/^sha256:[0-9a-f]{64}$/.test(h.currentHash)) return false;
     const i = remaining.findIndex(p => p.event === h.eventName && p.hash === h.currentHash);
     if (i < 0) return false;
     const [pin] = remaining.splice(i,1);
+    if (pin.excludeContext === true) {
+      if (h.enabled !== false || pin.key !== h.key) return false;
+    } else if (h.enabled !== true || h.eventName !== "preToolUse") return false;
     const digest = data => createHash("sha256").update(data).digest("hex");
     return digest(h.command) === pin.commandSha256 && Array.isArray(pin.helpers) &&
       [pin, ...pin.helpers].every(file => digest(readFileSync(file.script)) === file.sha256);
@@ -97,7 +111,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
   for (const key of Object.keys(clean)) if (key.startsWith("OTEL_")) delete clean[key];
   const flags = Object.entries(overrides).flatMap(([k,v]) => ["-c", k+"="+JSON.stringify(v)]);
   const group = process.platform !== "win32";
-  const child = spawn(bin, ["app-server", ...flags], { cwd, detached:group, env:clean, stdio:["pipe","pipe","ignore"] });
+  const child = spawn(bin, ["app-server", ...flags, ...contextFlags(policy)], { cwd, detached:group, env:clean, stdio:["pipe","pipe","ignore"] });
   let done = false, buffer = "", step = 0, owner, user, stamp, threadId, turnId, usage;
   const fail = () => finish("blocked");
   const timer = setTimeout(fail, probe ? 12000 : 60000);
