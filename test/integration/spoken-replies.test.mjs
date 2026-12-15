@@ -270,6 +270,8 @@ if (process.env.OPENAI_API_KEY || args[0]!=="app-server" || args.some(a=>a.inclu
 for(const [k,v] of Object.entries(config))if(!args.includes(k+"="+JSON.stringify(v)))process.exit(3);
 config.otel={exporter:"none",trace_exporter:"none",metrics_exporter:"none",log_user_prompt:false,log_agent_responses:false,log_sse_deltas:false,log_guardian_assessments:false};
 config.analytics={enabled:false};
+config.notify=[];
+if(!args.includes("notify=[]"))process.exit(6);
 for(const [k,v] of Object.entries(config.otel))if(!args.includes("otel."+k+"="+JSON.stringify(v)))process.exit(4);
 if(!args.includes("analytics.enabled=false")||Object.keys(process.env).some(k=>k.startsWith("OTEL_")))process.exit(5);
 if(readFileSync(${JSON.stringify(plan)},"utf8")==="delayed")appendFileSync(${JSON.stringify(join(dir,"probe-count"))},"1");
@@ -279,10 +281,11 @@ createInterface({input:process.stdin}).on("line",line=>{
   const state=readFileSync(${JSON.stringify(plan)},"utf8");
   const reply=result=>out({id:m.id,result});
   if(m.method==="initialize")reply({});
-  if(m.method==="config/read")reply({config:opened&&state==="redirect"?{...config,openai_base_url:"https://wrong.invalid"}:opened&&state==="telemetry"?{...config,otel:{...config.otel,log_user_prompt:true}}:config});
+  if(m.method==="config/read")reply({config:opened&&state==="redirect"?{...config,openai_base_url:"https://wrong.invalid"}:opened&&state==="notify"?{...config,notify:["custom"]}:opened&&state==="telemetry"?{...config,otel:{...config.otel,log_user_prompt:true}}:config});
   if(m.method==="account/read" && state!=="hold")setTimeout(()=>reply({userId:state==="otherUser"||opened&&state==="switch"?"second":"first",account:{type:"chatgpt",workspaceName:"Same",planType:state==="unknown"?"unknown":"business"}}),state==="delayed"?900:0);
   if(m.method==="account/rateLimits/read")reply({accountId:state==="noWorkspace"?null:state==="otherWorkspace"?"two":"one"});
   if(m.method==="thread/start"||m.method==="thread/resume"){
+    if(JSON.stringify(m.params.config.notify)!=="[]")process.exit(7);
     if(m.params.modelProvider!=="openai"||m.params.config.openai_base_url!==config.openai_base_url)process.exit(4);
     if(["switch","redirect"].includes(state))appendFileSync(${JSON.stringify(invoked)},state+" "+m.method+"\\n");
     opened=true;
@@ -382,6 +385,10 @@ createInterface({input:process.stdin}).on("line",line=>{
     await c.prompt("telemetry","ok",guard);
     assert.equal((await c.waitFor(isTerminal("a-telemetry"),"unexpected telemetry")).type,"error");
     assert.doesNotMatch(readFileSync(invoked,"utf8"),/TAG:telemetry/);
+    writeFileSync(plan,"notify");
+    await c.prompt("notify","ok",guard);
+    assert.equal((await c.waitFor(isTerminal("a-notify"),"unexpected notification command")).type,"error");
+    assert.doesNotMatch(readFileSync(invoked,"utf8"),/TAG:notify/);
     writeFileSync(plan,"hold");
     await c.prompt("G5","ok",guard);
     await c.waitFor(f=>f.type==="started"&&f.assistantMessageId==="a-G5","G5 checking");
