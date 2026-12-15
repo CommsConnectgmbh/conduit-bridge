@@ -576,6 +576,27 @@ export function sessionOwner(sid) {
   return row ? row.user_email : null;
 }
 
+// Only publish a new binding with all three keys. Recheck durable state
+// under the writer lock so a concurrent retirement cannot be overwritten.
+export function reserveScoutSession(sid, principal, account) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const keys = ["scout.principal.v1:", "scout.owner.v1:", "scout.v1:"].map(k => k + sid);
+    const free = sessionOwner(sid) === null && kvGet("scout.discarded.v1:" + principal) === null &&
+      keys.every(k => kvGet(k) === null);
+    if (free) {
+      kvSet(keys[0], principal);
+      kvSet(keys[1], account);
+      kvSet(keys[2], "1");
+    }
+    db.exec("COMMIT");
+    return free;
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* SQLite may already have rolled back */ }
+    throw error;
+  }
+}
+
 // Commit the owner-scoped delete, cascading history deletion and ID
 // retirement together. A process exit between statements rolls back all.
 export function deleteSession(sid, email, principal, discardedKey) {

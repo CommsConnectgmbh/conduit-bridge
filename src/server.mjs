@@ -52,7 +52,7 @@ import { PLAYER_ID } from "./sonos.mjs";
 import { createPhase4 } from "./phase4.mjs";
 import { runIsolatedClaude } from "./isolated-claude.mjs";
 import { followUpPrompt } from "./automation-text.mjs";
-import { sessionOrigin, setTurnOrigin, setTurnEnd, kvGet, kvSet } from "./db.mjs";
+import { sessionOrigin, setTurnOrigin, setTurnEnd, kvGet, kvSet, reserveScoutSession } from "./db.mjs";
 import { createClaudeLogin } from "./claude-login.mjs";
 import { createTodos } from "./todos.mjs";
 import { createConnections } from "./connections.mjs";
@@ -2576,10 +2576,7 @@ function scoutAccessFor(engine,sid,email) {
     // Each pending ID may have been deleted, queued or claimed independently.
     if (!owner || !eligible()) return false;
     if (kvGet(marker) === "1") return kvGet(key) === owner;
-    kvSet("scout.principal.v1:" + sid, reservationOwner(sid, email));
-    kvSet(key, owner);
-    kvSet(marker, "1");
-    return true;
+    return reserveScoutSession(sid, reservationOwner(sid, email), owner);
   }).catch(() => false);
 }
 

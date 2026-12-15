@@ -33,7 +33,7 @@ function trusted(config) {
 // Only explicitly pinned, already trusted local command hooks. Never change
 // Codex trust or disable its guards. Hosts without hooks need no policy file.
 // The owner-only JSON array binds each event and CLI currentHash to its
-// reviewed script path and SHA-256. A changed or missing entry blocks Scout.
+// reviewed command, script and helper digests. A changed or missing entry blocks Scout.
 function hookPolicy(env) {
   const home = env.CODEX_HOME || join(homedir(),".codex");
   const file = join(home,"conduit-scout-hooks.json");
@@ -59,7 +59,9 @@ function approvedHooks(result, policy) {
     const i = remaining.findIndex(p => p.event === h.eventName && p.hash === h.currentHash);
     if (i < 0) return false;
     const [pin] = remaining.splice(i,1);
-    return createHash("sha256").update(readFileSync(pin.script)).digest("hex") === pin.sha256;
+    const digest = data => createHash("sha256").update(data).digest("hex");
+    return digest(h.command) === pin.commandSha256 && Array.isArray(pin.helpers) &&
+      [pin, ...pin.helpers].every(file => digest(readFileSync(file.script)) === file.sha256);
   });
 }
 
@@ -145,6 +147,9 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
     const r = msg.result;
     switch (step) {
       case 1:
+        // Opening a thread must not execute a session hook before we can
+        // inspect its effective hooks. Only admit CLI builds tested for this.
+        if (r.userAgent?.split(" ")[0] !== "conduit_scout/0.177.4") return fail();
         send({method:"initialized"});
         config();
         break;
