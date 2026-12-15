@@ -281,13 +281,18 @@ createInterface({input:process.stdin}).on("line",line=>{
   const state=readFileSync(${JSON.stringify(plan)},"utf8");
   const reply=result=>out({id:m.id,result});
   if(m.method==="initialize")reply({});
+  if(m.method==="hooks/list"){
+    if(opened ? !m.params.threadId : !m.params.cwds?.length)process.exit(8);
+    const hooks=state==="newHook"||opened&&state==="lateHook"?[{handlerType:"command",trustStatus:"trusted",eventName:"stop",enabled:true}]:[];
+    reply({data:[{hooks,warnings:[],errors:[]}]});
+  }
   if(m.method==="config/read")reply({config:opened&&state==="redirect"?{...config,openai_base_url:"https://wrong.invalid"}:opened&&state==="notify"?{...config,notify:["custom"]}:opened&&state==="telemetry"?{...config,otel:{...config.otel,log_user_prompt:true}}:config});
   if(m.method==="account/read" && state!=="hold")setTimeout(()=>reply({userId:state==="otherUser"||opened&&state==="switch"?"second":"first",account:{type:"chatgpt",workspaceName:"Same",planType:state==="unknown"?"unknown":"business"}}),state==="delayed"?900:0);
   if(m.method==="account/rateLimits/read")reply({accountId:state==="noWorkspace"?null:state==="otherWorkspace"?"two":"one"});
   if(m.method==="thread/start"||m.method==="thread/resume"){
     if(JSON.stringify(m.params.config.notify)!=="[]")process.exit(7);
     if(m.params.modelProvider!=="openai"||m.params.config.openai_base_url!==config.openai_base_url)process.exit(4);
-    if(["switch","redirect"].includes(state))appendFileSync(${JSON.stringify(invoked)},state+" "+m.method+"\\n");
+    if(["switch","redirect","lateHook"].includes(state))appendFileSync(${JSON.stringify(invoked)},state+" "+m.method+"\\n");
     opened=true;
     reply({thread:{id:"11111111-2222-4333-8444-555555555555"},modelProvider:"openai"});
   }
@@ -366,7 +371,7 @@ createInterface({input:process.stdin}).on("line",line=>{
     assert.equal((await c.waitFor(isTerminal("a-G6"),"history without marker blocked")).type,"error");
     await c.prompt("G7","ok",{engine:"claude"});
     assert.equal((await c.waitFor(isTerminal("a-G7"),"history engine switch blocked")).type,"error");
-    for (const [mode,tag] of [["switch","G8"],["redirect","G9"]]) {
+    for (const [mode,tag] of [["switch","G8"],["redirect","G9"],["lateHook","G10"]]) {
       writeFileSync(plan,mode);
       const freshId=crypto.randomUUID();
       assert.equal(await access(freshId),true);
@@ -381,6 +386,9 @@ createInterface({input:process.stdin}).on("line",line=>{
       const transcript=readFileSync(invoked,"utf8");
       for(const path of ["thread/start","thread/resume"])assert.ok(transcript.includes(mode+" "+path),mode+" "+path);
     }
+    writeFileSync(plan,"newHook");
+    assert.equal(await access(crypto.randomUUID()),false);
+    assert.doesNotMatch(readFileSync(invoked,"utf8"),/TAG:G10/);
     writeFileSync(plan,"telemetry");
     await c.prompt("telemetry","ok",guard);
     assert.equal((await c.waitFor(isTerminal("a-telemetry"),"unexpected telemetry")).type,"error");

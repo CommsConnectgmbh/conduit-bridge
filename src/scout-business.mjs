@@ -2,7 +2,7 @@
 // and message all use that process. No login changes, no credentials in argv.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import { statSync, readFileSync, lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -28,6 +28,39 @@ function trusted(config) {
     !config.model_providers?.openai && Array.isArray(config.notify) && config.notify.length === 0 &&
     config.analytics?.enabled === false &&
     Object.entries(telemetry).every(([k,v]) => config.otel?.[k] === v);
+}
+
+// Only explicitly pinned, already trusted local command hooks. Never change
+// Codex trust or disable its guards. Hosts without hooks need no policy file.
+// The owner-only JSON array binds each event and CLI currentHash to its
+// reviewed script path and SHA-256. A changed or missing entry blocks Scout.
+function hookPolicy(env) {
+  const home = env.CODEX_HOME || join(homedir(),".codex");
+  const file = join(home,"conduit-scout-hooks.json");
+  let stat;
+  try { stat = lstatSync(file); } catch (e) {
+    if (e.code === "ENOENT") return {home, pins:[]};
+    throw e;
+  }
+  if (!stat.isFile() || !process.getuid || stat.uid !== process.getuid() || (stat.mode & 0o077)) throw Error("unsafe policy");
+  const pins = JSON.parse(readFileSync(file,"utf8"));
+  if (!Array.isArray(pins) || !pins.length) throw Error("invalid policy");
+  return {home, pins};
+}
+
+function approvedHooks(result, policy) {
+  const [entry] = result.data;
+  if (result.data.length !== 1 || entry.errors.length || entry.warnings.length ||
+      !Array.isArray(entry.hooks) || entry.hooks.length !== policy.pins.length) return false;
+  const remaining = policy.pins.slice();
+  return entry.hooks.every(h => {
+    if (!h.enabled || h.source !== "user" || h.sourcePath !== join(policy.home,"hooks.json") ||
+        h.trustStatus !== "trusted" || h.handlerType !== "command" || !/^sha256:[0-9a-f]{64}$/.test(h.currentHash)) return false;
+    const i = remaining.findIndex(p => p.event === h.eventName && p.hash === h.currentHash);
+    if (i < 0) return false;
+    const [pin] = remaining.splice(i,1);
+    return createHash("sha256").update(readFileSync(pin.script)).digest("hex") === pin.sha256;
+  });
 }
 
 function identity(result, accountId) {
@@ -57,6 +90,7 @@ export function guardedScoutStart(bin,cwd,env,options) {
 
 function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
   const clean = { ...env };
+  const policy = hookPolicy(clean);
   for (const key of ["OPENAI_API_KEY","CODEX_API_KEY","OPENAI_BASE_URL","OPENAI_API_BASE","CODEX_BASE_URL","CHATGPT_BASE_URL"]) delete clean[key];
   for (const key of Object.keys(clean)) if (key.startsWith("OTEL_")) delete clean[key];
   const flags = Object.entries(overrides).flatMap(([k,v]) => ["-c", k+"="+JSON.stringify(v)]);
@@ -93,6 +127,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
       if (msg.id != null) return fail();
       if (msg.method === "account/updated" && user) return fail();
       const p = msg.params;
+      if (msg.method === "hook/completed") hooks?.onHook?.(p.run.eventName,p.run.status);
       if (!turnId || p?.threadId !== threadId || (p.turnId && p.turnId !== turnId)) return;
       if (msg.method === "item/started" || msg.method === "item/completed") {
         const item = p.item;
@@ -115,15 +150,19 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         break;
       case 2:
         if (!trusted(r.config)) return fail();
+        request("hooks/list",{cwds:[cwd]});
+        break;
+      case 3:
+        if (!approvedHooks(r,policy)) return fail();
         stamp = loginStamp(clean);
         account();
         break;
-      case 3:
+      case 4:
         if (r.account?.type !== "chatgpt" || !plans.has(r.account.planType)) return fail();
         user = r;
         workspace();
         break;
-      case 4: {
+      case 5: {
         owner = identity(user,r.accountId);
         if (!owner || stamp !== loginStamp(clean) || !bind(owner)) return fail();
         if (probe) return finish("ok");
@@ -133,24 +172,28 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         else request("thread/start",params);
         break;
       }
-      case 5:
+      case 6:
         threadId = r.thread?.id;
         if (!threadId || (resumeId && resumeId !== threadId) || r.modelProvider !== "openai") return fail();
         config();
         break;
-      case 6:
+      case 7:
         if (!trusted(r.config)) return fail();
+        request("hooks/list",{threadId});
+        break;
+      case 8:
+        if (!approvedHooks(r,policy)) return fail();
         account();
         break;
-      case 7:
+      case 9:
         user = r;
         workspace();
         break;
-      case 8:
+      case 10:
         if (identity(user,r.accountId) !== owner || loginStamp(clean) !== stamp || !bind(owner)) return fail();
         request("turn/start",{threadId,input:[{type:"text",text:prompt,text_elements:[]}]});
         break;
-      case 9:
+      case 11:
         turnId = r.turn?.id;
         if (!turnId) return fail();
         event({type:"thread.started",thread_id:threadId});
