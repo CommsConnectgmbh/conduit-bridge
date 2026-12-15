@@ -1509,26 +1509,12 @@ async function handleApi(req, res, u, auth) {
       });
     }
     if (!isMessages && req.method === "DELETE") {
-      const r = deleteSession(sid, email);
-      // deleteSession is email-scoped in SQL, so changes === 0 means the session
-      // either doesn't exist or belongs to someone else. Tearing down the runtime
-      // anyway would let any authenticated caller SIGTERM a foreign session's
-      // live child and wipe its reconnect state.
-      const marker = "scout.v1:" + sid;
-      // Access may have reserved an ID before the first prompt. Only retire
-      // an empty reservation belonging to this authenticated principal.
-      const empty = !r.changes && sessionOwner(sid) === null && kvGet(marker) === "1"
-        && ownsScoutReservation(sid, email);
-      if (!r.changes && !empty) {
-        // A DELETE can overtake even the first access request. Tombstone
-        // only this principal's unclaimed ID, not another user's UUID.
-        if (isUuid(sid) && sessionOwner(sid) === null && kvGet(marker) === null) {
-          kvSet(discardedDraftKey(sid, email), "1");
-        }
-        return json(res, 404, { ok: false, error: "not found" });
-      }
-      // A deleted regular chat cannot later be adopted as a Scout either.
-      kvSet(marker, kvGet(marker) === "1" ? "deleted" : "retired");
+      const r = deleteSession(sid, email, reservationOwner(sid, email),
+        isUuid(sid) ? discardedDraftKey(sid, email) : null);
+      // Do not tear down any runtime unless the authenticated owner
+      // successfully deleted the session or its own empty reservation.
+      const { empty } = r;
+      if (!r.changes && !empty) return json(res, 404, { ok: false, error: "not found" });
       if (!empty && journal.enabled) {
         journal.sessionEvent(sid, "deleted");
         // The agent's raw checkpoint file goes with the chat; the filtered

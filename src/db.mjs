@@ -576,8 +576,29 @@ export function sessionOwner(sid) {
   return row ? row.user_email : null;
 }
 
-export function deleteSession(sid, email) {
-  return Q.deleteSession.run(sid, email);
+// Commit the owner-scoped delete, cascading history deletion and ID
+// retirement together. A process exit between statements rolls back all.
+export function deleteSession(sid, email, principal, discardedKey) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const marker = "scout.v1:" + sid;
+    const state = kvGet(marker);
+    const owner = sessionOwner(sid);
+    const empty = owner === null && state === "1" && !!principal &&
+      kvGet("scout.principal.v1:" + sid) === principal;
+    const changes = owner === email ? Q.deleteSession.run(sid, email).changes : 0;
+    if (changes || empty) {
+      kvSet(marker, state === "1" ? "deleted" : "retired");
+    } else if (owner === null && state === null && discardedKey) {
+      // A discard can overtake even the first Scout access request.
+      kvSet(discardedKey, "1");
+    }
+    db.exec("COMMIT");
+    return { changes, empty };
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* SQLite may already have rolled back */ }
+    throw error;
+  }
 }
 
 export function listMessages(sid, email) {
