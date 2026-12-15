@@ -2,6 +2,7 @@
 // other module can spawn a process (see bridge-secrets.mjs).
 import { VAPID_ENV_KEY } from "./bridge-secrets.mjs";
 import http from "node:http";
+import { businessAvailable, guardedScoutStart } from "./scout-business.mjs";
 import { spawn } from "node:child_process";
 import { existsSync, appendFileSync, statSync, writeFileSync, realpathSync, mkdtempSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -1280,6 +1281,12 @@ async function handleApi(req, res, u, auth) {
 
   // Die Liste kommt unverändert aus der Registry — eine weitere Engine taucht
   // hier auf, sobald sie dort eingetragen ist, ohne Eingriff im Handler.
+  if (path === "/api/scout/access" && req.method === "GET") {
+    const engine = getEngine("codex");
+    const business = !enginePolicyBlock(engine) && engine.isAvailable() &&
+      await businessAvailable(engine.bin, sessionSpawnCwd(null), process.env).catch(() => false);
+    return json(res, 200, { ok: true, business: business === true });
+  }
   if (path === "/api/engines" && req.method === "GET") {
     return json(res, 200, {
       ok: true,
@@ -1708,7 +1715,7 @@ function maybeFlushQueue(rt) {
     turnStatus: "running",
   });
   log("info", "queue_flush_start", { sid: rt.sid, remaining: rt.promptQueue.length });
-  spawnInflight(rt, next.sess, next.content, next.assistantId, next.userMessageId, next.engine, next.model, { readOnly: next.readOnly === true, spoken: next.spoken === true });
+  spawnInflight(rt, next.sess, next.content, next.assistantId, next.userMessageId, next.engine, next.model, { readOnly: next.readOnly === true, spoken: next.spoken === true, scout: next.scout === true });
 }
 
 function broadcast(rt, obj) {
@@ -2256,7 +2263,7 @@ function spawnInflight(rt, sess, prompt, assistantId, userMessageId = null, engi
   const engineDef = resolveEngine(engine || rt.engine || sess.engine || DEFAULT_ENGINE_ID);
   // Switched off or misconfigured by the operator: say so before anything
   // runs. Never fall back to another engine, that would bypass the decision.
-  const blocked = enginePolicyBlock(engineDef);
+  const blocked = opts.scout && engineDef.id !== "codex" ? "Scout requires Codex Business." : enginePolicyBlock(engineDef);
   if (blocked) {
     log("warn", "turn_blocked_by_policy", { sid: rt.sid, engine: engineDef.id });
     recordTurnEnd(rt, { assistantId, userMessageId, engine: engineDef.id, model, startedAt: Date.now(), content: "" }, "error", { error: blocked, kind: "policy" });
@@ -2287,7 +2294,7 @@ function spawnInflight(rt, sess, prompt, assistantId, userMessageId = null, engi
   if (engineDef.usesWarmPool && warmPool) {
     return spawnInflightWarm(rt, sess, enginePrompt, assistantId, userMessageId, model || rt.model || sess.model, { readOnly });
   }
-  return runInflightTurn(engineDef, rt, sess, enginePrompt, assistantId, userMessageId, model || rt.model || sess.model, { readOnly });
+  return runInflightTurn(engineDef, rt, sess, enginePrompt, assistantId, userMessageId, model || rt.model || sess.model, { readOnly, scout: opts.scout });
 }
 
 // V3.0: stream the turn through the warm process pool (token-by-token, no boot).
@@ -2525,9 +2532,16 @@ function agentContextFor(sid) {
 }
 const ENGINES_WITH_JOURNAL_CONTEXT = new Set(["claude", "codex"]);
 
-function startChildTransport(engine, { cwd, args, hooks, sid = null }) {
-  const child = spawn(engine.bin, args, {
-    cwd, env: { ...process.env, ...(sid ? agentEnvFor(sid) : {}), FORCE_COLOR: "0" },
+function startChildTransport(engine, { cwd, args, hooks, sid = null, scout = false }) {
+  const env = { ...process.env, ...(sid ? agentEnvFor(sid) : {}), FORCE_COLOR: "0" };
+  if (scout) return guardedScoutStart(engine.bin, cwd, env, args, hooks,
+    (bin, clean, checked) => launchChild(bin, cwd, clean, checked, hooks));
+  return launchChild(engine.bin, cwd, env, args, hooks);
+}
+
+function launchChild(bin, cwd, env, args, hooks) {
+  const child = spawn(bin, args, {
+    cwd, env,
     stdio: ["ignore", "pipe", "pipe"],
   });
   // See the Alexa path: decode across chunk boundaries, not per chunk.
@@ -2891,7 +2905,7 @@ function runInflightTurn(engine, rt, sess, prompt, assistantId, userMessageId = 
         systemAppend: engine.id === "claude" ? journalContext : null,
         readOnly,
       });
-      proc = startChildTransport(engine, { cwd: spawnCwd, args, hooks, sid: ENGINES_WITH_JOURNAL_CONTEXT.has(engine.id) ? rt.sid : null });
+      proc = startChildTransport(engine, { cwd: spawnCwd, args, hooks, scout: opts.scout, sid: ENGINES_WITH_JOURNAL_CONTEXT.has(engine.id) ? rt.sid : null });
     }
   } catch (e) {
     // Without the wrap-up the queue would sit here forever: no inflight is ever
@@ -3082,6 +3096,15 @@ function handleSocket(ws) {
       // Part of a spoken conversation: ask for a short answer that reads well
       // aloud (spoken.mjs). Changes only the wording, never the rights.
       const spoken = msg.spoken === true;
+      // A second device can open a Scout conversation through normal history.
+      // Keep the restriction even if that client no longer has the local ID.
+      const scoutKey = "scout.v1:" + sid;
+      const markedScout = kvGet(scoutKey) === "1";
+      const scout = markedScout || msg.scout === true;
+      if (scout && (msg.engine !== "codex" || sessionOrigin(sid).origin === "schedule")) {
+        send({ type: "error", assistantMessageId: msg.assistantMessageId, message: "Scout needs a live Codex chat." });
+        return;
+      }
       const promptBytes = Buffer.byteLength(msg.content, "utf8");
       if (promptBytes > MAX_PROMPT_BYTES) {
         send({ type: "error", assistantMessageId: msg.assistantMessageId, message: `Message too long (${promptBytes} bytes, max ${MAX_PROMPT_BYTES}). Please attach it as a file.` });
@@ -3097,6 +3120,8 @@ function handleSocket(ws) {
         try { ws.close(); } catch {}
         return;
       }
+
+      if (scout && !markedScout) kvSet(scoutKey, "1");
 
       // Retry of a prompt we already accepted (mobile reconnect resends the
       // frame with the same ids). Report the outcome; never run it again.
@@ -3181,7 +3206,7 @@ function handleSocket(ws) {
             const qUser = msg.userMessageId || cryptoRandom();
             try { insertUserMessage(sid, qUser, msg.content); } catch { /* dup id ignored */ }
             const qAsst = newAssistantId(sid, msg.assistantMessageId, qUser, targetModel, targetEngine);
-            rt.promptQueue.push({ content: msg.content, userMessageId: qUser, assistantId: qAsst, sess: sess2, engine: targetEngine, model: targetModel, readOnly, spoken });
+            rt.promptQueue.push({ content: msg.content, userMessageId: qUser, assistantId: qAsst, sess: sess2, engine: targetEngine, model: targetModel, readOnly, spoken, scout });
             recordTurnAccepted(rt, { state: "queued", assistantId: qAsst, userMessageId: qUser, engine: targetEngine, model: targetModel, queuePosition: rt.promptQueue.length });
             broadcast(rt, { type: "queued", userMessageId: qUser, assistantMessageId: qAsst, queuePosition: rt.promptQueue.length, turnStatus: "queued" });
             rt.inflight = null;
@@ -3220,7 +3245,7 @@ function handleSocket(ws) {
             engine: targetEngine,
             model: targetModel,
             readOnly,
-            spoken,
+            spoken, scout,
           });
           recordTurnAccepted(rt, { state: "queued", assistantId: qAssistantId, userMessageId: qUserMsgId, engine: targetEngine, model: targetModel, queuePosition: rt.promptQueue.length });
           broadcast(rt, {
@@ -3265,7 +3290,7 @@ function handleSocket(ws) {
       rt.claudeSessionId = sess.claude_session_id || rt.claudeSessionId || null;
       rt.lastUsed = Date.now();
 
-      spawnInflight(rt, sess, msg.content, assistantId, userMsgId, targetEngine, targetModel, { readOnly, spoken });
+      spawnInflight(rt, sess, msg.content, assistantId, userMsgId, targetEngine, targetModel, { readOnly, spoken, scout });
     }
    } catch (e) {
      log("error", "ws_message_failed", { sid, err: String(e?.stack || e).slice(0, 500) });

@@ -247,3 +247,62 @@ test("a spoken prompt that waits in the queue keeps asking for a spoken answer",
   await stopBridge("SIGTERM");
   killFakes();
 });
+
+test("Scout verifies the actual Codex login again after queueing and blocks unknown plans", {skip:!POSIX,timeout:60000},async()=>{
+  const bin = join(dir,"fake-codex.mjs");
+  const plan = join(dir,"plan");
+  const invoked = join(dir,"scout-exec");
+  writeFileSync(plan,"business");
+  writeFileSync(bin,`#!${process.execPath}
+import { readFileSync, appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const out = obj => console.log(JSON.stringify(obj));
+const args = process.argv.slice(2);
+if (process.env.OPENAI_API_KEY || !args.includes('model_provider="openai"') || !args.includes('forced_login_method="chatgpt"')) process.exit(2);
+if (args[0]==="app-server") {
+  if(args.some(a=>a.includes("TAG:")))process.exit(3);
+  createInterface({input:process.stdin}).on("line",line=>{
+    const m=JSON.parse(line);
+    if(m.method==="initialize")out({id:m.id,result:{}});
+    if(m.method==="account/read") {
+      const planType=readFileSync(${JSON.stringify(plan)},"utf8");
+      if(planType!=="hold")out({id:m.id,result:{account:{type:"chatgpt",planType}}});
+    }
+  });
+} else if (args[0]==="exec") {
+  appendFileSync(${JSON.stringify(invoked)},args.at(-1)+"\\n");
+  out({type:"item.completed",item:{type:"agent_message",text:"answer"}});
+  setTimeout(()=>out({type:"turn.completed",usage:{}}),1000);
+}
+`,{mode:0o700});
+  bridge=await startBridge({warm:false,env:{CODEX_BIN:bin,OPENAI_API_KEY:"fixture"}});
+  const c=await pairedClient("7a11a6ea-e35d-4814-9927-6aa72ec6abcc");
+  try {
+    assert.equal((await c.call("GET","/api/scout/access")).body.business,true);
+    const guard={engine:"codex",scout:true};
+    await c.prompt("G1","ok",guard);
+    await c.waitFor(f=>f.type==="chunk"&&f.assistantMessageId==="a-G1","G1 running");
+    await c.prompt("G2","ok",guard);
+    await c.waitFor(f=>f.type==="queued"&&f.assistantMessageId==="a-G2","G2 queued");
+    writeFileSync(plan,"unknown");
+    assert.equal((await c.waitFor(isTerminal("a-G1"),"G1 complete")).type,"done");
+    assert.equal((await c.waitFor(isTerminal("a-G2"),"G2 blocked")).type,"error");
+    assert.equal((await c.call("GET","/api/scout/access")).body.business,false);
+    await c.prompt("G3","ok",guard);
+    assert.equal((await c.waitFor(isTerminal("a-G3"),"G3 blocked")).type,"error");
+    await c.prompt("G4","ok",{engine:"claude",scout:true});
+    assert.equal((await c.waitFor(isTerminal("a-G4"),"wrong engine blocked")).type,"error");
+    await c.prompt("G6","ok",{engine:"codex"});
+    assert.equal((await c.waitFor(isTerminal("a-G6"),"history without marker blocked")).type,"error");
+    await c.prompt("G7","ok",{engine:"claude"});
+    assert.equal((await c.waitFor(isTerminal("a-G7"),"history engine switch blocked")).type,"error");
+    writeFileSync(plan,"hold");
+    await c.prompt("G5","ok",guard);
+    await c.waitFor(f=>f.type==="started"&&f.assistantMessageId==="a-G5","G5 checking");
+    await c.send({type:"stop"});
+    assert.equal((await c.waitFor(isTerminal("a-G5"),"stop during check")).type,"error");
+    const log=readFileSync(invoked,"utf8");
+    assert.match(log,/TAG:G1/);
+    assert.doesNotMatch(log,/TAG:G[234567]/);
+  } finally {await c.close(); await stopBridge();}
+});
