@@ -1514,9 +1514,20 @@ async function handleApi(req, res, u, auth) {
       // either doesn't exist or belongs to someone else. Tearing down the runtime
       // anyway would let any authenticated caller SIGTERM a foreign session's
       // live child and wipe its reconnect state.
-      if (!r.changes) return json(res, 404, { ok: false, error: "not found" });
-      if (kvGet("scout.v1:" + sid) === "1") kvSet("scout.v1:" + sid, "deleted");
-      if (journal.enabled) {
+      const marker = "scout.v1:" + sid;
+      // Access may have reserved an ID before the first prompt. Only retire
+      // an empty reservation belonging to this authenticated principal.
+      const empty = !r.changes && sessionOwner(sid) === null && kvGet(marker) === "1"
+        && ownsScoutReservation(sid, email);
+      if (!r.changes && !empty) {
+        // Don't let a late account check bind a just-discarded draft.
+        if (sessionOwner(sid) === null && kvGet(marker) === null &&
+            scoutChecks.has(JSON.stringify([email, sid]))) kvSet(marker, "deleted");
+        return json(res, 404, { ok: false, error: "not found" });
+      }
+      // A deleted regular chat cannot later be adopted as a Scout either.
+      kvSet(marker, kvGet(marker) === "1" ? "deleted" : "retired");
+      if (!empty && journal.enabled) {
         journal.sessionEvent(sid, "deleted");
         // The agent's raw checkpoint file goes with the chat; the filtered
         // journal stays (it is the record that the chat existed and ended).
@@ -1552,7 +1563,7 @@ async function handleApi(req, res, u, auth) {
       rt?.inflight?.proc?.stop("session_delete");
       if (warmPool) warmPool.stop(sid);
       runtime.delete(sid);
-      return json(res, 200, { ok: true, deleted: r.changes });
+      return json(res, 200, { ok: true, deleted: empty ? 1 : r.changes });
     }
     if (!isMessages && req.method === "PATCH") {
       const body = await readJson(req) || {};
@@ -2539,13 +2550,19 @@ const ENGINES_WITH_JOURNAL_CONTEXT = new Set(["claude", "codex"]);
 // Only access checks can establish a binding. A turn may compare, never
 // adopt the current account, even on the first message of an empty chat.
 const scoutChecks = new Map();
+function reservationOwner(sid, email) {
+  return createHash("sha256").update(JSON.stringify([sid, email])).digest("hex");
+}
+function ownsScoutReservation(sid, email) {
+  return kvGet("scout.principal.v1:" + sid) === reservationOwner(sid, email);
+}
 function scoutAccessFor(engine,sid,email) {
   const marker = "scout.v1:" + sid;
   const key = "scout.owner.v1:" + sid;
   function eligible() {
     const existing = sessionOwner(sid);
     const marked = kvGet(marker);
-    if (marked !== null) return marked === "1" && !!kvGet(key) && (existing === null || existing === email);
+    if (marked !== null) return marked === "1" && ownsScoutReservation(sid, email) && !!kvGet(key) && (existing === null || existing === email);
     // Never adopt an existing thread, a queued turn or a partial binding.
     const rt = runtime.get(sid);
     return existing === null && !kvGet(key) && !rt?.inflight && !rt?.promptQueue?.length;
@@ -2557,6 +2574,7 @@ function scoutAccessFor(engine,sid,email) {
       // The first normal message could have arrived during account/read.
       if (!eligible()) return false;
       if (kvGet(marker) === "1") return kvGet(key) === owner;
+      kvSet("scout.principal.v1:" + sid, reservationOwner(sid, email));
       kvSet(key, owner);
       kvSet(marker, "1");
       return true;
@@ -3138,7 +3156,7 @@ function handleSocket(ws) {
       // Keep the restriction even if that client no longer has the local ID.
       const scoutKey = "scout.v1:" + sid;
       const marker = kvGet(scoutKey);
-      if (marker === "deleted") {
+      if (marker === "deleted" || (marker === "1" && !ownsScoutReservation(sid, email))) {
         send({ type:"error", assistantMessageId:msg.assistantMessageId, message:"This chat was deleted." });
         return;
       }

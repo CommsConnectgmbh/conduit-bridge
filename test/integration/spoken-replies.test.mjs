@@ -406,6 +406,22 @@ createInterface({input:process.stdin}).on("line",line=>{
       assert.ok(transcript.messages.some(m=>m.content==="normal resume"));
     } finally {await normal.close();}
     const del=async id=>(await c.call("DELETE","/api/sessions/"+id)).body;
+    assert.equal((await del(normalId)).ok,true);
+    assert.equal(await access(normalId),false);
+    const emptyId = crypto.randomUUID();
+    assert.equal(await access(emptyId),true);
+    assert.ok(!(await sessions()).some(row => row.id === emptyId));
+    assert.equal((await del(emptyId)).ok,true);
+    const other = await pairedClient(emptyId);
+    try {
+      assert.equal((await other.call("GET","/api/scout/access?sid="+emptyId)).body.business,false);
+      await other.prompt("emptyDeleted","ok",guard);
+      const rejected = await other.waitFor(isTerminal("a-emptyDeleted"),"deleted reservation");
+      assert.equal(rejected.type,"error");
+      assert.match(rejected.message,/deleted/);
+      assert.ok(!(await sessions()).some(row => row.id === emptyId));
+    } finally {await other.close();}
+    assert.equal((await del(emptyId)).error,"not found");
     assert.equal((await del(sid)).ok,true);
     assert.equal((await del(sid)).error,"not found");
     assert.equal((await del(crypto.randomUUID())).error,"not found");
