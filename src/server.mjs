@@ -2532,10 +2532,16 @@ function agentContextFor(sid) {
 }
 const ENGINES_WITH_JOURNAL_CONTEXT = new Set(["claude", "codex"]);
 
-function startChildTransport(engine, { cwd, args, hooks, sid = null, scout = false }) {
+function startChildTransport(engine, { cwd, args, hooks, sid = null, scout = null }) {
   const env = { ...process.env, ...(sid ? agentEnvFor(sid) : {}), FORCE_COLOR: "0" };
-  if (scout) return guardedScoutStart(engine.bin, cwd, env, args, hooks,
-    (bin, clean, checked) => launchChild(bin, cwd, clean, checked, hooks));
+  if (scout) return guardedScoutStart(engine.bin, cwd, env, {
+    ...scout, hooks, sandbox: AGENT_POLICY.codex.sandbox || "danger-full-access",
+    bind: owner => {
+      const key = "scout.owner.v1:" + sid;
+      if (!kvGet(key)) kvSet(key, owner);
+      return kvGet(key) === owner;
+    },
+  });
   return launchChild(engine.bin, cwd, env, args, hooks);
 }
 
@@ -2905,7 +2911,7 @@ function runInflightTurn(engine, rt, sess, prompt, assistantId, userMessageId = 
         systemAppend: engine.id === "claude" ? journalContext : null,
         readOnly,
       });
-      proc = startChildTransport(engine, { cwd: spawnCwd, args, hooks, scout: opts.scout, sid: ENGINES_WITH_JOURNAL_CONTEXT.has(engine.id) ? rt.sid : null });
+      proc = startChildTransport(engine, { cwd: spawnCwd, args, hooks, scout: opts.scout ? {prompt:finalPrompt,model:targetModel,resumeId} : null, sid: ENGINES_WITH_JOURNAL_CONTEXT.has(engine.id) ? rt.sid : null });
     }
   } catch (e) {
     // Without the wrap-up the queue would sit here forever: no inflight is ever

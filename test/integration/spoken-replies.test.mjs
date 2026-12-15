@@ -248,7 +248,7 @@ test("a spoken prompt that waits in the queue keeps asking for a spoken answer",
   killFakes();
 });
 
-test("Scout verifies the actual Codex login again after queueing and blocks unknown plans", {skip:!POSIX,timeout:60000},async()=>{
+test("Scout verifies Business on dequeue and blocks account switches and changed destinations before turn/start on new and resumed threads", {skip:!POSIX,timeout:60000},async()=>{
   const bin = join(dir,"fake-codex.mjs");
   const plan = join(dir,"plan");
   const invoked = join(dir,"scout-exec");
@@ -258,22 +258,31 @@ import { readFileSync, appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const out = obj => console.log(JSON.stringify(obj));
 const args = process.argv.slice(2);
-if (process.env.OPENAI_API_KEY || !args.includes('model_provider="openai"') || !args.includes('forced_login_method="chatgpt"')) process.exit(2);
-if (args[0]==="app-server") {
-  if(args.some(a=>a.includes("TAG:")))process.exit(3);
-  createInterface({input:process.stdin}).on("line",line=>{
-    const m=JSON.parse(line);
-    if(m.method==="initialize")out({id:m.id,result:{}});
-    if(m.method==="account/read") {
-      const planType=readFileSync(${JSON.stringify(plan)},"utf8");
-      if(planType!=="hold")out({id:m.id,result:{account:{type:"chatgpt",planType}}});
-    }
-  });
-} else if (args[0]==="exec") {
-  appendFileSync(${JSON.stringify(invoked)},args.at(-1)+"\\n");
-  out({type:"item.completed",item:{type:"agent_message",text:"answer"}});
-  setTimeout(()=>out({type:"turn.completed",usage:{}}),1000);
-}
+const config={model_provider:"openai",openai_base_url:"https://chatgpt.com/backend-api/codex",chatgpt_base_url:"https://chatgpt.com/backend-api"};
+if (process.env.OPENAI_API_KEY || args[0]!=="app-server" || args.some(a=>a.includes("forced_login_method")||a.includes("TAG:")))process.exit(2);
+for(const [k,v] of Object.entries(config))if(!args.includes(k+"="+JSON.stringify(v)))process.exit(3);
+let opened=false;
+createInterface({input:process.stdin}).on("line",line=>{
+  const m=JSON.parse(line);
+  const state=readFileSync(${JSON.stringify(plan)},"utf8");
+  const reply=result=>out({id:m.id,result});
+  if(m.method==="initialize")reply({});
+  if(m.method==="config/read")reply({config:opened&&state==="redirect"?{...config,openai_base_url:"https://wrong.invalid"}:config});
+  if(m.method==="account/read" && state!=="hold")reply({userId:opened&&state==="switch"?"second":"first",account:{type:"chatgpt",planType:state==="unknown"?"unknown":"business"}});
+  if(m.method==="thread/start"||m.method==="thread/resume"){
+    if(m.params.modelProvider!=="openai"||m.params.config.openai_base_url!==config.openai_base_url)process.exit(4);
+    if(["switch","redirect"].includes(state))appendFileSync(${JSON.stringify(invoked)},state+" "+m.method+"\\n");
+    opened=true;
+    reply({thread:{id:"11111111-2222-4333-8444-555555555555"},modelProvider:"openai"});
+  }
+  if(m.method==="turn/start"){
+    appendFileSync(${JSON.stringify(invoked)},m.params.input[0].text+"\\n");
+    const threadId=m.params.threadId;
+    reply({turn:{id:"turn"}});
+    out({method:"item/completed",params:{threadId,turnId:"turn",item:{type:"agentMessage",text:"answer"}}});
+    setTimeout(()=>out({method:"turn/completed",params:{threadId,turn:{id:"turn",status:"completed"}}}),1000);
+  }
+});
 `,{mode:0o700});
   bridge=await startBridge({warm:false,env:{CODEX_BIN:bin,OPENAI_API_KEY:"fixture"}});
   const c=await pairedClient("7a11a6ea-e35d-4814-9927-6aa72ec6abcc");
@@ -296,6 +305,19 @@ if (args[0]==="app-server") {
     assert.equal((await c.waitFor(isTerminal("a-G6"),"history without marker blocked")).type,"error");
     await c.prompt("G7","ok",{engine:"claude"});
     assert.equal((await c.waitFor(isTerminal("a-G7"),"history engine switch blocked")).type,"error");
+    for (const [mode,tag] of [["switch","G8"],["redirect","G9"]]) {
+      writeFileSync(plan,mode);
+      const fresh=await pairedClient(crypto.randomUUID());
+      try {
+        for(const target of [fresh,c]){
+          const label = tag + (target === fresh ? "fresh" : "resume");
+          await target.prompt(label,"ok",guard);
+          assert.equal((await target.waitFor(isTerminal("a-"+label),mode+" blocked")).type,"error");
+        }
+      } finally {await fresh.close();}
+      const transcript=readFileSync(invoked,"utf8");
+      for(const path of ["thread/start","thread/resume"])assert.ok(transcript.includes(mode+" "+path),mode+" "+path);
+    }
     writeFileSync(plan,"hold");
     await c.prompt("G5","ok",guard);
     await c.waitFor(f=>f.type==="started"&&f.assistantMessageId==="a-G5","G5 checking");
@@ -303,6 +325,6 @@ if (args[0]==="app-server") {
     assert.equal((await c.waitFor(isTerminal("a-G5"),"stop during check")).type,"error");
     const log=readFileSync(invoked,"utf8");
     assert.match(log,/TAG:G1/);
-    assert.doesNotMatch(log,/TAG:G[234567]/);
+    assert.doesNotMatch(log,/TAG:G[23456789]/);
   } finally {await c.close(); await stopBridge();}
 });

@@ -1,85 +1,153 @@
-// A paired client may ask whether Scout is available. The answer is only
-// advisory. Check the same CLI again at dispatch (including queued turns).
+// One private app-server per turn. Account, effective configuration, thread
+// and message all use that process. No login changes, no credentials in argv.
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 const plans = new Set(["business", "team", "self_serve_business", "self_serve_business_prolite"]);
-const flags = ["-c", 'model_provider="openai"', "-c", 'forced_login_method="chatgpt"'];
-export function scoutEnvironment(env) {
-  const clean = { ...env };
-  for (const key of ["OPENAI_API_KEY","CODEX_API_KEY","OPENAI_BASE_URL","OPENAI_API_BASE","CODEX_BASE_URL","CHATGPT_BASE_URL"]) delete clean[key];
-  return clean;
+const provider = {
+  model_provider: "openai",
+  openai_base_url: "https://chatgpt.com/backend-api/codex",
+  chatgpt_base_url: "https://chatgpt.com/backend-api",
+};
+
+function trusted(config) {
+  return Object.entries(provider).every(([k,v]) => config?.[k] === v) &&
+    !config.model_providers?.openai;
 }
 
-function standardConfig(env) {
+function identity(result) {
+  const a = result?.account;
+  if (a?.type !== "chatgpt" || !plans.has(a.planType) || !result.userId) return null;
+  return createHash("sha256").update(JSON.stringify([result.userId,a.email,a.workspaceName])).digest("hex");
+}
+
+// Also fail closed on replacement of the login file during setup. Never
+// open it or copy credentials. Some installs use only the system keychain.
+function loginStamp(env) {
   try {
-    const config = readFileSync(join(env.CODEX_HOME || join(homedir(), ".codex"), "config.toml"), "utf8");
-    return !/^\s*(?:\[\s*model_providers\b|(?:openai_base_url|chatgpt_base_url|model_providers)\s*[.=])/m.test(config);
-  } catch (e) { return e.code === "ENOENT"; }
+    const s = statSync(join(env.CODEX_HOME || join(homedir(),".codex"), "auth.json"), { bigint:true });
+    return [s.dev,s.ino,s.ctimeNs,s.size].join(":");
+  } catch (e) { if (e.code === "ENOENT") return "absent"; throw e; }
 }
 
-export function businessAvailable(bin, cwd, env, signal) {
-  if (!standardConfig(env) || signal?.aborted) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    const child = spawn(bin, ["app-server", ...flags], { cwd, env: scoutEnvironment(env), stdio: ["pipe","pipe","ignore"] });
-    let done = false, buffer = "", initialized = false;
-    const finish = (ok = false) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", cancel);
-      child.stdin.end();
-      child.kill("SIGKILL");
-      resolve(ok);
-    };
-    const cancel = () => finish(false);
-    const timer = setTimeout(cancel, 10000);
-    signal?.addEventListener("abort", cancel, {once:true});
-    child.once("error", cancel);
-    child.once("close", cancel);
-    child.stdin.on("error", cancel);
-    child.stdout.on("error", cancel);
-    const send = (o) => child.stdin.write(JSON.stringify(o) + "\n");
-    child.stdout.setEncoding("utf8").on("data", (chunk) => {
-      buffer += chunk;
-      if (buffer.length > 1048576) return cancel();
-      while (!done && buffer.includes("\n")) {
-        const pos = buffer.indexOf("\n");
-        let msg;
-        try { msg = JSON.parse(buffer.slice(0,pos)); } catch { return cancel(); }
-        buffer = buffer.slice(pos+1);
-        if (!initialized && msg?.id === 1 && msg.result) {
-          initialized = true;
-          send({method:"initialized"});
-          send({id:2, method:"account/read", params:{refreshToken:false}});
-        } else if (initialized && msg?.id === 2) {
-          const account = msg.result?.account;
-          return finish(account?.type === "chatgpt" && plans.has(account.planType));
-        }
-      }
-    });
-    send({id:1,method:"initialize",params:{clientInfo:{name:"conduit_scout",version:"1"}}});
+export function businessAvailable(bin,cwd,env) {
+  return new Promise(resolve => {
+    try { connect(bin,cwd,env,{ probe:resolve }); } catch { resolve(false); }
   });
 }
 
-// Keep an actual cancellable transport in the queue slot during account/read.
-// Never hand a prompt to the CLI performing the probe.
-export function guardedScoutStart(bin, cwd, env, args, hooks, start) {
-  const ac = new AbortController();
-  const clean = scoutEnvironment(env);
-  let proc = null;
-  businessAvailable(bin, cwd, clean, ac.signal).then((ok) => {
-    if (ac.signal.aborted) return hooks.onClose(null, "SIGTERM", "");
-    if (!ok) return hooks.onFailure("Scout requires a verified Codex Business account.");
-    const index = args[1] === "resume" ? 2 : 1;
-    proc = start(bin, clean, [...args.slice(0,index), ...flags, ...args.slice(index)]);
-  }).catch(() => hooks.onFailure("Scout could not verify Codex Business."));
-  return {
-    kind:"child",
-    stop: (reason) => proc ? proc.stop(reason) : ac.abort(),
-    isAlive: () => proc ? proc.isAlive() : true,
-    isDead: () => proc ? proc.isDead() : false,
-  };
+export function guardedScoutStart(bin,cwd,env,options) {
+  return connect(bin,cwd,env,options);
+}
+
+function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
+  const clean = { ...env };
+  for (const key of ["OPENAI_API_KEY","CODEX_API_KEY","OPENAI_BASE_URL","OPENAI_API_BASE","CODEX_BASE_URL","CHATGPT_BASE_URL"]) delete clean[key];
+  const flags = Object.entries(provider).flatMap(([k,v]) => ["-c", k+"="+JSON.stringify(v)]);
+  const child = spawn(bin, ["app-server", ...flags], { cwd, env:clean, stdio:["pipe","pipe","ignore"] });
+  let done = false, buffer = "", step = 0, owner, stamp, threadId, turnId;
+  const fail = () => finish("blocked");
+  const timer = setTimeout(fail, probe ? 12000 : 60000);
+  function finish(state) {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    child.stdin.end();
+    child.kill("SIGKILL");
+    if (probe) return probe(state === "ok");
+    if (state === "blocked") return hooks.onFailure("Scout could not confirm the Codex Business session and destination.");
+    if (state === "failed") return hooks.onFailure("Scout could not complete the Codex turn.");
+    hooks.onClose(state === "ok" ? 0 : null, state === "stop" ? "SIGTERM" : null, "");
+  }
+  const send = msg => child.stdin.write(JSON.stringify(msg)+"\n");
+  function request(method,params) { send({id:++step,method,params}); }
+  const account = () => request("account/read",{refreshToken:false});
+  const config = () => request("config/read",{cwd,includeLayers:false});
+  const event = data => hooks.onLine(JSON.stringify(data));
+  function handle(msg) {
+    if (msg.method) {
+      // No server-initiated permission, login or token refresh requests.
+      if (msg.id != null) return fail();
+      if (msg.method === "account/updated" && owner) return fail();
+      const p = msg.params;
+      if (!turnId || p?.threadId !== threadId || (p.turnId && p.turnId !== turnId)) return;
+      if (msg.method === "item/started" || msg.method === "item/completed") {
+        const item = p.item;
+        event({type:msg.method.replace("/","."),item:{...item,
+          type:item.type.replace(/[A-Z]/g,c=>"_"+c.toLowerCase()), aggregated_output:item.aggregatedOutput}});
+      } else if (msg.method === "thread/tokenUsage/updated" && p.tokenUsage?.last) {
+        const u = p.tokenUsage.last;
+        event({type:"turn.completed",usage:{input_tokens:u.inputTokens,output_tokens:u.outputTokens,cached_input_tokens:u.cachedInputTokens}});
+      } else if (msg.method === "turn/completed" && p.turn?.id === turnId) {
+        finish(p.turn.status === "completed" ? "ok" : "failed");
+      }
+      return;
+    }
+    if (msg.id !== step || !msg.result || msg.error) return fail();
+    const r = msg.result;
+    switch (step) {
+      case 1:
+        send({method:"initialized"});
+        config();
+        break;
+      case 2:
+        if (!trusted(r.config)) return fail();
+        stamp = loginStamp(clean);
+        account();
+        break;
+      case 3: {
+        owner = identity(r);
+        if (!owner || stamp !== loginStamp(clean)) return fail();
+        if (probe) return finish("ok");
+        if (!bind(owner)) return fail();
+        const params = {cwd,approvalPolicy:"never",sandbox,modelProvider:"openai",config:provider};
+        if (model && model !== "default") params.model = model;
+        if (resumeId) request("thread/resume",{...params,threadId:resumeId,excludeTurns:true});
+        else request("thread/start",params);
+        break;
+      }
+      case 4:
+        threadId = r.thread?.id;
+        if (!threadId || (resumeId && resumeId !== threadId) || r.modelProvider !== "openai") return fail();
+        config();
+        break;
+      case 5:
+        if (!trusted(r.config)) return fail();
+        account();
+        break;
+      case 6:
+        if (identity(r) !== owner || loginStamp(clean) !== stamp || !bind(owner)) return fail();
+        request("turn/start",{threadId,input:[{type:"text",text:prompt,text_elements:[]}]});
+        break;
+      case 7:
+        turnId = r.turn?.id;
+        if (!turnId) return fail();
+        event({type:"thread.started",thread_id:threadId});
+        clearTimeout(timer);
+        step++;
+        break;
+      default: fail();
+    }
+  }
+  child.once("error",fail);
+  child.once("close",()=>finish(turnId ? "failed" : "blocked"));
+  child.stdin.on("error",fail);
+  child.stdout.on("error",fail);
+  child.stdout.setEncoding("utf8").on("data",chunk=>{
+    if (done) return;
+    hooks?.onActivity();
+    buffer += chunk;
+    if (buffer.length > 16*1024*1024) return fail();
+    while (!done && buffer.includes("\n")) {
+      const pos = buffer.indexOf("\n");
+      const line = buffer.slice(0,pos);
+      buffer = buffer.slice(pos+1);
+      try { handle(JSON.parse(line)); } catch { fail(); }
+    }
+  });
+  request("initialize",{clientInfo:{name:"conduit_scout",version:"1"}});
+  return {kind:"child",stop:()=>finish("stop"),isAlive:()=>!done,isDead:()=>done};
 }
