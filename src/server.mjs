@@ -3162,7 +3162,7 @@ function handleSocket(ws) {
       // Keep the restriction even if that client no longer has the local ID.
       const scoutKey = "scout.v1:" + sid;
       const marker = kvGet(scoutKey);
-      if (marker === "deleted" || (marker === "1" && !ownsScoutReservation(sid, email)) ||
+      if (marker === "deleted" || marker === "retired" || (marker === "1" && !ownsScoutReservation(sid, email)) ||
           kvGet(discardedDraftKey(sid, email)) !== null) {
         send({ type:"error", assistantMessageId:msg.assistantMessageId, message:"This chat was deleted." });
         return;

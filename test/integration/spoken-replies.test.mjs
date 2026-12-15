@@ -260,6 +260,7 @@ import { createInterface } from "node:readline";
 const out = obj => console.log(JSON.stringify(obj));
 const args = process.argv.slice(2);
 if(args[0]==="exec"){
+  appendFileSync(${JSON.stringify(invoked)},"normal-exec\\n");
   out({type:"thread.started",thread_id:"88888888-2222-4333-8444-555555555555"});
   out({type:"item.completed",item:{type:"agent_message",text:args.includes("resume")?"normal resume":"normal start"}});
   setTimeout(()=>{out({type:"turn.completed",usage:{}});process.exit(0)},850);
@@ -408,6 +409,23 @@ createInterface({input:process.stdin}).on("line",line=>{
     const del=async id=>(await c.call("DELETE","/api/sessions/"+id)).body;
     assert.equal((await del(normalId)).ok,true);
     assert.equal(await access(normalId),false);
+    const callsBefore = readFileSync(invoked,"utf8");
+    const staleNormal = await pairedClient(normalId);
+    try {
+      await staleNormal.prompt("N4","ok",{engine:"codex"});
+      const rejected = await staleNormal.waitFor(isTerminal("a-N4"),"late normal message");
+      assert.equal(rejected.type,"error");
+      assert.match(rejected.message,/deleted/);
+      assert.ok(!(await sessions()).some(row => row.id === normalId));
+      assert.equal((await c.call("GET","/api/sessions/"+normalId+"/messages")).body.error,"not found");
+      assert.equal(readFileSync(invoked,"utf8"),callsBefore);
+    } finally {await staleNormal.close();}
+    const freshNormal = await pairedClient(crypto.randomUUID());
+    try {
+      await freshNormal.prompt("N5","ok",{engine:"codex"});
+      assert.equal((await freshNormal.waitFor(isTerminal("a-N5"),"new normal chat")).type,"done");
+      assert.equal(readFileSync(invoked,"utf8"),callsBefore+"normal-exec\n");
+    } finally {await freshNormal.close();}
     // Hold back the very first access call until after DELETE has finished.
     const lateId = crypto.randomUUID();
     const late = await pairedClient(lateId);
