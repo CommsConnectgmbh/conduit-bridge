@@ -1285,7 +1285,7 @@ async function handleApi(req, res, u, auth) {
     const sid = u.searchParams.get("sid");
     const engine = getEngine("codex");
     const business = isUuid(sid) && sessionOrigin(sid).origin !== "schedule" &&
-      !enginePolicyBlock(engine) && engine.isAvailable() && await scoutAccessFor(engine,sid);
+      !enginePolicyBlock(engine) && engine.isAvailable() && await scoutAccessFor(engine,sid,email);
     return json(res, 200, { ok: true, business: business === true });
   }
   if (path === "/api/engines" && req.method === "GET") {
@@ -1302,6 +1302,7 @@ async function handleApi(req, res, u, auth) {
       ok: true,
       sessions: rows.map((r) => ({
         id: r.id,
+        ...(kvGet("scout.v1:" + r.id) === "1" ? { scout:true } : {}),
         title: r.title,
         updatedAt: r.updated_at,
         cwd: r.cwd || null,
@@ -1454,6 +1455,7 @@ async function handleApi(req, res, u, auth) {
       const so = sessionOrigin(sid);
       return json(res, 200, {
         ok: true,
+        ...(kvGet("scout.v1:" + sid) === "1" ? { scout:true } : {}),
         origin: so.origin,
         automationId: so.automationId,
         // turnStatus/turnError: how each answer ended (see TURN_STATES in
@@ -1513,6 +1515,7 @@ async function handleApi(req, res, u, auth) {
       // anyway would let any authenticated caller SIGTERM a foreign session's
       // live child and wipe its reconnect state.
       if (!r.changes) return json(res, 404, { ok: false, error: "not found" });
+      if (kvGet("scout.v1:" + sid) === "1") kvSet("scout.v1:" + sid, "deleted");
       if (journal.enabled) {
         journal.sessionEvent(sid, "deleted");
         // The agent's raw checkpoint file goes with the chat; the filtered
@@ -2536,18 +2539,31 @@ const ENGINES_WITH_JOURNAL_CONTEXT = new Set(["claude", "codex"]);
 // Only access checks can establish a binding. A turn may compare, never
 // adopt the current account, even on the first message of an empty chat.
 const scoutChecks = new Map();
-function scoutAccessFor(engine,sid) {
-  if (!scoutChecks.has(sid)) {
-    const checking = businessAvailable(engine.bin, sessionSpawnCwd(null), process.env, owner => {
-      const key = "scout.owner.v1:" + sid;
-      if (!kvGet(key)) kvSet(key, owner);
-      if (kvGet(key) !== owner) return false;
-      kvSet("scout.v1:" + sid, "1");
-      return true;
-    }).catch(() => false).finally(() => scoutChecks.delete(sid));
-    scoutChecks.set(sid, checking);
+function scoutAccessFor(engine,sid,email) {
+  const marker = "scout.v1:" + sid;
+  const key = "scout.owner.v1:" + sid;
+  function eligible() {
+    const existing = sessionOwner(sid);
+    const marked = kvGet(marker);
+    if (marked !== null) return marked === "1" && !!kvGet(key) && (existing === null || existing === email);
+    // Never adopt an existing thread, a queued turn or a partial binding.
+    const rt = runtime.get(sid);
+    return existing === null && !kvGet(key) && !rt?.inflight && !rt?.promptQueue?.length;
   }
-  return scoutChecks.get(sid);
+  if (!eligible()) return Promise.resolve(false);
+  const scope = JSON.stringify([email,sid]);
+  if (!scoutChecks.has(scope)) {
+    const checking = businessAvailable(engine.bin, sessionSpawnCwd(null), process.env, owner => {
+      // The first normal message could have arrived during account/read.
+      if (!eligible()) return false;
+      if (kvGet(marker) === "1") return kvGet(key) === owner;
+      kvSet(key, owner);
+      kvSet(marker, "1");
+      return true;
+    }).catch(() => false).finally(() => scoutChecks.delete(scope));
+    scoutChecks.set(scope, checking);
+  }
+  return scoutChecks.get(scope);
 }
 
 function startChildTransport(engine, { cwd, args, hooks, sid = null, scout = null }) {
@@ -3121,7 +3137,12 @@ function handleSocket(ws) {
       // A second device can open a Scout conversation through normal history.
       // Keep the restriction even if that client no longer has the local ID.
       const scoutKey = "scout.v1:" + sid;
-      const markedScout = kvGet(scoutKey) === "1";
+      const marker = kvGet(scoutKey);
+      if (marker === "deleted") {
+        send({ type:"error", assistantMessageId:msg.assistantMessageId, message:"This chat was deleted." });
+        return;
+      }
+      const markedScout = marker === "1";
       const scout = markedScout || msg.scout === true;
       if (scout && (!markedScout || msg.engine !== "codex" || sessionOrigin(sid).origin === "schedule")) {
         send({ type: "error", assistantMessageId: msg.assistantMessageId, message: "Scout needs a live Codex chat." });

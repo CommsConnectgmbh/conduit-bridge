@@ -47,8 +47,9 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
   const clean = { ...env };
   for (const key of ["OPENAI_API_KEY","CODEX_API_KEY","OPENAI_BASE_URL","OPENAI_API_BASE","CODEX_BASE_URL","CHATGPT_BASE_URL"]) delete clean[key];
   const flags = Object.entries(provider).flatMap(([k,v]) => ["-c", k+"="+JSON.stringify(v)]);
-  const child = spawn(bin, ["app-server", ...flags], { cwd, env:clean, stdio:["pipe","pipe","ignore"] });
-  let done = false, buffer = "", step = 0, owner, user, stamp, threadId, turnId;
+  const group = process.platform !== "win32";
+  const child = spawn(bin, ["app-server", ...flags], { cwd, detached:group, env:clean, stdio:["pipe","pipe","ignore"] });
+  let done = false, buffer = "", step = 0, owner, user, stamp, threadId, turnId, usage;
   const fail = () => finish("blocked");
   const timer = setTimeout(fail, probe ? 12000 : 60000);
   function finish(state) {
@@ -56,7 +57,10 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
     done = true;
     clearTimeout(timer);
     child.stdin.end();
-    child.kill("SIGKILL");
+    if (group && child.pid && state !== "ok") {
+      // Only this turn's isolated process group, never another CLI session.
+      try { process.kill(-child.pid,"SIGKILL"); } catch { child.kill("SIGKILL"); }
+    } else child.kill("SIGKILL");
     if (probe) return probe(state === "ok");
     if (state === "blocked") return hooks.onFailure("Scout could not confirm the Codex Business session and destination.");
     if (state === "failed") return hooks.onFailure("Scout could not complete the Codex turn.");
@@ -80,11 +84,11 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
       if (msg.method === "item/started" || msg.method === "item/completed") {
         const item = p.item;
         event({type:msg.method.replace("/","."),item:{...item,
-          type:item.type.replace(/[A-Z]/g,c=>"_"+c.toLowerCase()), aggregated_output:item.aggregatedOutput}});
+          type:item.type.replace(/[A-Z]/g,c=>"_"+c.toLowerCase()), exit_code:item.exitCode, aggregated_output:item.aggregatedOutput}});
       } else if (msg.method === "thread/tokenUsage/updated" && p.tokenUsage?.last) {
-        const u = p.tokenUsage.last;
-        event({type:"turn.completed",usage:{input_tokens:u.inputTokens,output_tokens:u.outputTokens,cached_input_tokens:u.cachedInputTokens}});
+        usage = p.tokenUsage.last;
       } else if (msg.method === "turn/completed" && p.turn?.id === turnId) {
+        if (usage) event({type:"turn.completed",usage:{input_tokens:usage.inputTokens,output_tokens:usage.outputTokens,cached_input_tokens:usage.cachedInputTokens}});
         finish(p.turn.status === "completed" ? "ok" : "failed");
       }
       return;

@@ -255,9 +255,15 @@ test("Scout verifies Business on dequeue and blocks account switches and changed
   writeFileSync(plan,"business");
   writeFileSync(bin,`#!${process.execPath}
 import { readFileSync, appendFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 const out = obj => console.log(JSON.stringify(obj));
 const args = process.argv.slice(2);
+if(args[0]==="exec"){
+  out({type:"thread.started",thread_id:"88888888-2222-4333-8444-555555555555"});
+  out({type:"item.completed",item:{type:"agent_message",text:args.includes("resume")?"normal resume":"normal start"}});
+  setTimeout(()=>{out({type:"turn.completed",usage:{}});process.exit(0)},850);
+} else {
 const config={model_provider:"openai",openai_base_url:"https://chatgpt.com/backend-api/codex",chatgpt_base_url:"https://chatgpt.com/backend-api"};
 if (process.env.OPENAI_API_KEY || args[0]!=="app-server" || args.some(a=>a.includes("forced_login_method")||a.includes("TAG:")))process.exit(2);
 for(const [k,v] of Object.entries(config))if(!args.includes(k+"="+JSON.stringify(v)))process.exit(3);
@@ -282,9 +288,15 @@ createInterface({input:process.stdin}).on("line",line=>{
     const threadId=m.params.threadId;
     reply({turn:{id:"turn"}});
     out({method:"item/completed",params:{threadId,turnId:"turn",item:{type:"agentMessage",text:"answer"}}});
+    if(state==="child"){
+      const sub=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"});
+      appendFileSync(${JSON.stringify(join(dir,"child.pid"))},String(sub.pid));
+      return;
+    }
     setTimeout(()=>out({method:"turn/completed",params:{threadId,turn:{id:"turn",status:"completed"}}}),1000);
   }
 });
+}
 `,{mode:0o700});
   bridge=await startBridge({warm:false,env:{CODEX_BIN:bin,OPENAI_API_KEY:"fixture"}});
   const sid="7a11a6ea-e35d-4814-9927-6aa72ec6abcc";
@@ -354,6 +366,50 @@ createInterface({input:process.stdin}).on("line",line=>{
     await c.waitFor(f=>f.type==="started"&&f.assistantMessageId==="a-G5","G5 checking");
     await c.send({type:"stop"});
     assert.equal((await c.waitFor(isTerminal("a-G5"),"stop during check")).type,"error");
+    writeFileSync(plan,"child");
+    await c.prompt("child","ok",guard);
+    await c.waitFor(f=>f.type==="chunk"&&f.assistantMessageId==="a-child","child running");
+    const pidFile=join(dir,"child.pid");
+    for(let i=0;i<80&&!existsSync(pidFile);i++)await sleep(25);
+    const pid=Number(readFileSync(pidFile,"utf8"));
+    assert.ok(pid>1 && alive(pid));
+    try {
+      await c.send({type:"stop"});
+      await c.waitFor(isTerminal("a-child"),"child stop");
+      for(let i=0;i<80&&alive(pid);i++)await sleep(25);
+      assert.equal(alive(pid),false);
+    } finally { if(alive(pid))process.kill(pid,"SIGKILL"); }
+    writeFileSync(plan,"business");
+    const sessions=async()=> (await c.call("GET","/api/sessions")).body.sessions;
+    assert.equal((await sessions()).find(r=>r.id===sid).scout,true);
+    assert.equal((await c.call("GET","/api/sessions/"+sid+"/messages")).body.scout,true);
+    const normalId=crypto.randomUUID();
+    const normal=await pairedClient(normalId);
+    try {
+      await normal.prompt("N1","ok",{engine:"codex"});
+      await normal.waitFor(f=>f.type==="chunk"&&f.text==="normal start","normal history");
+      await normal.prompt("N2","ok",{engine:"codex"});
+      await normal.waitFor(f=>f.type==="queued","normal pending");
+      const row=async()=> (await sessions()).find(r=>r.id===normalId);
+      const before=await row();
+      assert.equal(before.engine,"codex");
+      assert.equal(before.scout,undefined);
+      assert.equal(await access(normalId),false);
+      assert.deepEqual(await row(),before);
+      await normal.waitFor(f=>f.type==="chunk"&&f.text==="normal resume","normal continuation");
+      assert.equal((await normal.waitFor(isTerminal("a-N2"),"normal finished")).type,"done");
+      assert.equal(await access(normalId),false);
+      await normal.prompt("N3","ok",guard);
+      assert.equal((await normal.waitFor(isTerminal("a-N3"),"cannot adopt history")).type,"error");
+      const transcript=(await c.call("GET","/api/sessions/"+normalId+"/messages")).body;
+      assert.equal(transcript.scout,undefined);
+      assert.ok(transcript.messages.some(m=>m.content==="normal resume"));
+    } finally {await normal.close();}
+    const del=async id=>(await c.call("DELETE","/api/sessions/"+id)).body;
+    assert.equal((await del(sid)).ok,true);
+    assert.equal((await del(sid)).error,"not found");
+    assert.equal((await del(crypto.randomUUID())).error,"not found");
+    assert.equal(await access(sid),false);
     const log=readFileSync(invoked,"utf8");
     assert.match(log,/TAG:G1/);
     assert.doesNotMatch(log,/TAG:(G[23456789]|readonly|sameName|otherUser|otherWorkspace|noWorkspace)/);
