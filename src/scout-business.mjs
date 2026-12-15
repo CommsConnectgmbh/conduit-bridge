@@ -13,9 +13,20 @@ const provider = {
   chatgpt_base_url: "https://chatgpt.com/backend-api",
 };
 
+const telemetry = {
+  exporter:"none", trace_exporter:"none", metrics_exporter:"none",
+  log_user_prompt:false, log_agent_responses:false, log_sse_deltas:false,
+  log_guardian_assessments:false,
+};
+const overrides = {
+  ...provider, "analytics.enabled":false,
+  ...Object.fromEntries(Object.entries(telemetry).map(([k,v])=>["otel."+k,v])),
+};
+
 function trusted(config) {
   return Object.entries(provider).every(([k,v]) => config?.[k] === v) &&
-    !config.model_providers?.openai;
+    !config.model_providers?.openai && config.analytics?.enabled === false &&
+    Object.entries(telemetry).every(([k,v]) => config.otel?.[k] === v);
 }
 
 function identity(result, accountId) {
@@ -46,7 +57,8 @@ export function guardedScoutStart(bin,cwd,env,options) {
 function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
   const clean = { ...env };
   for (const key of ["OPENAI_API_KEY","CODEX_API_KEY","OPENAI_BASE_URL","OPENAI_API_BASE","CODEX_BASE_URL","CHATGPT_BASE_URL"]) delete clean[key];
-  const flags = Object.entries(provider).flatMap(([k,v]) => ["-c", k+"="+JSON.stringify(v)]);
+  for (const key of Object.keys(clean)) if (key.startsWith("OTEL_")) delete clean[key];
+  const flags = Object.entries(overrides).flatMap(([k,v]) => ["-c", k+"="+JSON.stringify(v)]);
   const group = process.platform !== "win32";
   const child = spawn(bin, ["app-server", ...flags], { cwd, detached:group, env:clean, stdio:["pipe","pipe","ignore"] });
   let done = false, buffer = "", step = 0, owner, user, stamp, threadId, turnId, usage;
@@ -57,7 +69,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
     done = true;
     clearTimeout(timer);
     child.stdin.end();
-    if (group && child.pid && state !== "ok") {
+    if (group && child.pid) {
       // Only this turn's isolated process group, never another CLI session.
       try { process.kill(-child.pid,"SIGKILL"); } catch { child.kill("SIGKILL"); }
     } else child.kill("SIGKILL");
@@ -114,7 +126,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         owner = identity(user,r.accountId);
         if (!owner || stamp !== loginStamp(clean) || !bind(owner)) return fail();
         if (probe) return finish("ok");
-        const params = {cwd,approvalPolicy:"never",sandbox,modelProvider:"openai",config:provider};
+        const params = {cwd,approvalPolicy:"never",sandbox,modelProvider:"openai",config:{...provider,otel:telemetry,analytics:{enabled:false}}};
         if (model && model !== "default") params.model = model;
         if (resumeId) request("thread/resume",{...params,threadId:resumeId,excludeTurns:true});
         else request("thread/start",params);

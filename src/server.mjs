@@ -2537,7 +2537,19 @@ const ENGINES_WITH_JOURNAL_CONTEXT = new Set(["claude", "codex"]);
 
 // Only access checks can establish a binding. A turn may compare, never
 // adopt the current account, even on the first message of an empty chat.
-const scoutChecks = new Map();
+// Single-flight only while account/read is pending. Never cache the result
+// across checks. Per-session eligibility and turn-time checks stay separate.
+let scoutAccountProbe;
+function probeScoutOwner(engine) {
+  if (!scoutAccountProbe) {
+    let identity;
+    scoutAccountProbe = businessAvailable(engine.bin, sessionSpawnCwd(null), process.env, owner => {
+      identity = owner;
+      return true;
+    }).then(ok => ok ? identity : null).catch(() => null).finally(() => { scoutAccountProbe = null; });
+  }
+  return scoutAccountProbe;
+}
 function reservationOwner(sid, email) {
   return createHash("sha256").update(JSON.stringify([sid, email])).digest("hex");
 }
@@ -2560,20 +2572,15 @@ function scoutAccessFor(engine,sid,email) {
     return existing === null && !kvGet(key) && !rt?.inflight && !rt?.promptQueue?.length;
   }
   if (!eligible()) return Promise.resolve(false);
-  const scope = JSON.stringify([email,sid]);
-  if (!scoutChecks.has(scope)) {
-    const checking = businessAvailable(engine.bin, sessionSpawnCwd(null), process.env, owner => {
-      // The first normal message could have arrived during account/read.
-      if (!eligible()) return false;
-      if (kvGet(marker) === "1") return kvGet(key) === owner;
-      kvSet("scout.principal.v1:" + sid, reservationOwner(sid, email));
-      kvSet(key, owner);
-      kvSet(marker, "1");
-      return true;
-    }).catch(() => false).finally(() => scoutChecks.delete(scope));
-    scoutChecks.set(scope, checking);
-  }
-  return scoutChecks.get(scope);
+  return probeScoutOwner(engine).then(owner => {
+    // Each pending ID may have been deleted, queued or claimed independently.
+    if (!owner || !eligible()) return false;
+    if (kvGet(marker) === "1") return kvGet(key) === owner;
+    kvSet("scout.principal.v1:" + sid, reservationOwner(sid, email));
+    kvSet(key, owner);
+    kvSet(marker, "1");
+    return true;
+  }).catch(() => false);
 }
 
 function startChildTransport(engine, { cwd, args, hooks, sid = null, scout = null }) {

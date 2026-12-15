@@ -268,14 +268,19 @@ if(args[0]==="exec"){
 const config={model_provider:"openai",openai_base_url:"https://chatgpt.com/backend-api/codex",chatgpt_base_url:"https://chatgpt.com/backend-api"};
 if (process.env.OPENAI_API_KEY || args[0]!=="app-server" || args.some(a=>a.includes("forced_login_method")||a.includes("TAG:")))process.exit(2);
 for(const [k,v] of Object.entries(config))if(!args.includes(k+"="+JSON.stringify(v)))process.exit(3);
+config.otel={exporter:"none",trace_exporter:"none",metrics_exporter:"none",log_user_prompt:false,log_agent_responses:false,log_sse_deltas:false,log_guardian_assessments:false};
+config.analytics={enabled:false};
+for(const [k,v] of Object.entries(config.otel))if(!args.includes("otel."+k+"="+JSON.stringify(v)))process.exit(4);
+if(!args.includes("analytics.enabled=false")||Object.keys(process.env).some(k=>k.startsWith("OTEL_")))process.exit(5);
+if(readFileSync(${JSON.stringify(plan)},"utf8")==="delayed")appendFileSync(${JSON.stringify(join(dir,"probe-count"))},"1");
 let opened=false;
 createInterface({input:process.stdin}).on("line",line=>{
   const m=JSON.parse(line);
   const state=readFileSync(${JSON.stringify(plan)},"utf8");
   const reply=result=>out({id:m.id,result});
   if(m.method==="initialize")reply({});
-  if(m.method==="config/read")reply({config:opened&&state==="redirect"?{...config,openai_base_url:"https://wrong.invalid"}:config});
-  if(m.method==="account/read" && state!=="hold")reply({userId:state==="otherUser"||opened&&state==="switch"?"second":"first",account:{type:"chatgpt",workspaceName:"Same",planType:state==="unknown"?"unknown":"business"}});
+  if(m.method==="config/read")reply({config:opened&&state==="redirect"?{...config,openai_base_url:"https://wrong.invalid"}:opened&&state==="telemetry"?{...config,otel:{...config.otel,log_user_prompt:true}}:config});
+  if(m.method==="account/read" && state!=="hold")setTimeout(()=>reply({userId:state==="otherUser"||opened&&state==="switch"?"second":"first",account:{type:"chatgpt",workspaceName:"Same",planType:state==="unknown"?"unknown":"business"}}),state==="delayed"?900:0);
   if(m.method==="account/rateLimits/read")reply({accountId:state==="noWorkspace"?null:state==="otherWorkspace"?"two":"one"});
   if(m.method==="thread/start"||m.method==="thread/resume"){
     if(m.params.modelProvider!=="openai"||m.params.config.openai_base_url!==config.openai_base_url)process.exit(4);
@@ -289,10 +294,10 @@ createInterface({input:process.stdin}).on("line",line=>{
     const threadId=m.params.threadId;
     reply({turn:{id:"turn"}});
     out({method:"item/completed",params:{threadId,turnId:"turn",item:{type:"agentMessage",text:"answer"}}});
-    if(state==="child"){
+    if(state==="child"||state==="childDone"){
       const sub=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"});
       appendFileSync(${JSON.stringify(join(dir,"child.pid"))},String(sub.pid));
-      return;
+      if(state==="child")return;
     }
     setTimeout(()=>out({method:"turn/completed",params:{threadId,turn:{id:"turn",status:"completed"}}}),1000);
   }
@@ -306,6 +311,17 @@ createInterface({input:process.stdin}).on("line",line=>{
   const sentinel=join(dir,"sentinel");
   writeFileSync(sentinel,"unchanged");
   try {
+    writeFileSync(plan,"delayed");
+    const countFile=join(dir,"probe-count");
+    const candidates=Array.from({length:8},()=>crypto.randomUUID());
+    const checks=Promise.all(candidates.map(access));
+    for(let i=0;i<80&&!existsSync(countFile);i++)await sleep(20);
+    assert.equal(readFileSync(countFile,"utf8"),"1");
+    assert.equal((await c.call("DELETE","/api/sessions/"+candidates[1])).body.error,"not found");
+    assert.deepEqual(await checks,candidates.map((_,i)=>i!==1));
+    assert.equal(readFileSync(countFile,"utf8"),"1");
+    writeFileSync(plan,"business");
+    assert.equal(await access(candidates[1]),false);
     assert.equal(await access(sid),true);
     const guard={engine:"codex",scout:true};
     const checkReadOnly=async tag=>{
@@ -362,6 +378,10 @@ createInterface({input:process.stdin}).on("line",line=>{
       const transcript=readFileSync(invoked,"utf8");
       for(const path of ["thread/start","thread/resume"])assert.ok(transcript.includes(mode+" "+path),mode+" "+path);
     }
+    writeFileSync(plan,"telemetry");
+    await c.prompt("telemetry","ok",guard);
+    assert.equal((await c.waitFor(isTerminal("a-telemetry"),"unexpected telemetry")).type,"error");
+    assert.doesNotMatch(readFileSync(invoked,"utf8"),/TAG:telemetry/);
     writeFileSync(plan,"hold");
     await c.prompt("G5","ok",guard);
     await c.waitFor(f=>f.type==="started"&&f.assistantMessageId==="a-G5","G5 checking");
@@ -380,6 +400,16 @@ createInterface({input:process.stdin}).on("line",line=>{
       for(let i=0;i<80&&alive(pid);i++)await sleep(25);
       assert.equal(alive(pid),false);
     } finally { if(alive(pid))process.kill(pid,"SIGKILL"); }
+    writeFileSync(pidFile,"");
+    writeFileSync(plan,"childDone");
+    await c.prompt("childDone","ok",guard);
+    assert.equal((await c.waitFor(isTerminal("a-childDone"),"normal close")).type,"done");
+    const remaining=Number(readFileSync(pidFile,"utf8"));
+    assert.ok(remaining>1);
+    try {
+      for(let i=0;i<80&&alive(remaining);i++)await sleep(25);
+      assert.equal(alive(remaining),false);
+    } finally { if(alive(remaining))process.kill(remaining,"SIGKILL"); }
     writeFileSync(plan,"business");
     const sessions=async()=> (await c.call("GET","/api/sessions")).body.sessions;
     assert.equal((await sessions()).find(r=>r.id===sid).scout,true);
