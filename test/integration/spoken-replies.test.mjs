@@ -268,7 +268,8 @@ createInterface({input:process.stdin}).on("line",line=>{
   const reply=result=>out({id:m.id,result});
   if(m.method==="initialize")reply({});
   if(m.method==="config/read")reply({config:opened&&state==="redirect"?{...config,openai_base_url:"https://wrong.invalid"}:config});
-  if(m.method==="account/read" && state!=="hold")reply({userId:opened&&state==="switch"?"second":"first",account:{type:"chatgpt",planType:state==="unknown"?"unknown":"business"}});
+  if(m.method==="account/read" && state!=="hold")reply({userId:state==="otherUser"||opened&&state==="switch"?"second":"first",account:{type:"chatgpt",workspaceName:"Same",planType:state==="unknown"?"unknown":"business"}});
+  if(m.method==="account/rateLimits/read")reply({accountId:state==="noWorkspace"?null:state==="otherWorkspace"?"two":"one"});
   if(m.method==="thread/start"||m.method==="thread/resume"){
     if(m.params.modelProvider!=="openai"||m.params.config.openai_base_url!==config.openai_base_url)process.exit(4);
     if(["switch","redirect"].includes(state))appendFileSync(${JSON.stringify(invoked)},state+" "+m.method+"\\n");
@@ -276,6 +277,7 @@ createInterface({input:process.stdin}).on("line",line=>{
     reply({thread:{id:"11111111-2222-4333-8444-555555555555"},modelProvider:"openai"});
   }
   if(m.method==="turn/start"){
+    if(m.params.input[0].text.includes("readonly"))appendFileSync(${JSON.stringify(join(dir,"sentinel"))},"changed");
     appendFileSync(${JSON.stringify(invoked)},m.params.input[0].text+"\\n");
     const threadId=m.params.threadId;
     reply({turn:{id:"turn"}});
@@ -285,10 +287,30 @@ createInterface({input:process.stdin}).on("line",line=>{
 });
 `,{mode:0o700});
   bridge=await startBridge({warm:false,env:{CODEX_BIN:bin,OPENAI_API_KEY:"fixture"}});
-  const c=await pairedClient("7a11a6ea-e35d-4814-9927-6aa72ec6abcc");
+  const sid="7a11a6ea-e35d-4814-9927-6aa72ec6abcc";
+  const c=await pairedClient(sid);
+  const access=async id=>(await c.call("GET","/api/scout/access?sid="+id)).body.business;
+  const sentinel=join(dir,"sentinel");
+  writeFileSync(sentinel,"unchanged");
   try {
-    assert.equal((await c.call("GET","/api/scout/access")).body.business,true);
+    assert.equal(await access(sid),true);
     const guard={engine:"codex",scout:true};
+    const checkReadOnly=async tag=>{
+      await c.prompt(tag,"ok",{...guard,readOnly:true});
+      const result=await c.waitFor(isTerminal("a-"+tag),tag);
+      assert.equal(result.type,"error");
+      assert.match(result.message,/No process was started/);
+      assert.equal(readFileSync(sentinel,"utf8"),"unchanged");
+    };
+    await checkReadOnly("readonlyFresh");
+    for(const mode of ["otherUser","otherWorkspace","noWorkspace"]){
+      writeFileSync(plan,mode);
+      await c.prompt(mode,"ok",guard);
+      assert.equal((await c.waitFor(isTerminal("a-"+mode),mode)).type,"error");
+      assert.equal(await access(sid),false);
+      assert.equal(existsSync(invoked),false);
+    }
+    writeFileSync(plan,"business");
     await c.prompt("G1","ok",guard);
     await c.waitFor(f=>f.type==="chunk"&&f.assistantMessageId==="a-G1","G1 running");
     await c.prompt("G2","ok",guard);
@@ -296,7 +318,14 @@ createInterface({input:process.stdin}).on("line",line=>{
     writeFileSync(plan,"unknown");
     assert.equal((await c.waitFor(isTerminal("a-G1"),"G1 complete")).type,"done");
     assert.equal((await c.waitFor(isTerminal("a-G2"),"G2 blocked")).type,"error");
-    assert.equal((await c.call("GET","/api/scout/access")).body.business,false);
+    assert.equal(await access(sid),false);
+    writeFileSync(plan,"business");
+    await checkReadOnly("readonlyResume");
+    writeFileSync(plan,"otherWorkspace");
+    assert.equal(await access(sid),false);
+    await c.prompt("sameName","ok",guard);
+    assert.equal((await c.waitFor(isTerminal("a-sameName"),"different workspace")).type,"error");
+    writeFileSync(plan,"unknown");
     await c.prompt("G3","ok",guard);
     assert.equal((await c.waitFor(isTerminal("a-G3"),"G3 blocked")).type,"error");
     await c.prompt("G4","ok",{engine:"claude",scout:true});
@@ -307,7 +336,9 @@ createInterface({input:process.stdin}).on("line",line=>{
     assert.equal((await c.waitFor(isTerminal("a-G7"),"history engine switch blocked")).type,"error");
     for (const [mode,tag] of [["switch","G8"],["redirect","G9"]]) {
       writeFileSync(plan,mode);
-      const fresh=await pairedClient(crypto.randomUUID());
+      const freshId=crypto.randomUUID();
+      assert.equal(await access(freshId),true);
+      const fresh=await pairedClient(freshId);
       try {
         for(const target of [fresh,c]){
           const label = tag + (target === fresh ? "fresh" : "resume");
@@ -325,6 +356,6 @@ createInterface({input:process.stdin}).on("line",line=>{
     assert.equal((await c.waitFor(isTerminal("a-G5"),"stop during check")).type,"error");
     const log=readFileSync(invoked,"utf8");
     assert.match(log,/TAG:G1/);
-    assert.doesNotMatch(log,/TAG:G[23456789]/);
+    assert.doesNotMatch(log,/TAG:(G[23456789]|readonly|sameName|otherUser|otherWorkspace|noWorkspace)/);
   } finally {await c.close(); await stopBridge();}
 });

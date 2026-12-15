@@ -1282,9 +1282,10 @@ async function handleApi(req, res, u, auth) {
   // Die Liste kommt unverändert aus der Registry — eine weitere Engine taucht
   // hier auf, sobald sie dort eingetragen ist, ohne Eingriff im Handler.
   if (path === "/api/scout/access" && req.method === "GET") {
+    const sid = u.searchParams.get("sid");
     const engine = getEngine("codex");
-    const business = !enginePolicyBlock(engine) && engine.isAvailable() &&
-      await businessAvailable(engine.bin, sessionSpawnCwd(null), process.env).catch(() => false);
+    const business = isUuid(sid) && sessionOrigin(sid).origin !== "schedule" &&
+      !enginePolicyBlock(engine) && engine.isAvailable() && await scoutAccessFor(engine,sid);
     return json(res, 200, { ok: true, business: business === true });
   }
   if (path === "/api/engines" && req.method === "GET") {
@@ -2273,8 +2274,8 @@ function spawnInflight(rt, sess, prompt, assistantId, userMessageId = null, engi
   }
   // Read-only only where the engine can enforce it itself (Claude's tool
   // options) or has no tools at all. Never run such a turn with full rights.
-  if (readOnly && !engineDef.supportsReadOnly && engineDef.capabilities?.tools !== false) {
-    const message = `${engineDef.name} cannot run read-only on this bridge. Switch the chat to Claude for read-only runs.`;
+  if (readOnly && (opts.scout || (!engineDef.supportsReadOnly && engineDef.capabilities?.tools !== false))) {
+    const message = opts.scout ? "Read-only Scout turns are not supported. No process was started." : `${engineDef.name} cannot run read-only on this bridge. Switch the chat to Claude for read-only runs.`;
     log("warn", "turn_blocked_read_only_unsupported", { sid: rt.sid, engine: engineDef.id });
     recordTurnEnd(rt, { assistantId, userMessageId, engine: engineDef.id, model, startedAt: Date.now(), content: "" }, "error", { error: message, kind: "policy" });
     broadcast(rt, { type: "error", message, assistantMessageId: assistantId, turnStatus: "error" });
@@ -2532,15 +2533,28 @@ function agentContextFor(sid) {
 }
 const ENGINES_WITH_JOURNAL_CONTEXT = new Set(["claude", "codex"]);
 
+// Only access checks can establish a binding. A turn may compare, never
+// adopt the current account, even on the first message of an empty chat.
+const scoutChecks = new Map();
+function scoutAccessFor(engine,sid) {
+  if (!scoutChecks.has(sid)) {
+    const checking = businessAvailable(engine.bin, sessionSpawnCwd(null), process.env, owner => {
+      const key = "scout.owner.v1:" + sid;
+      if (!kvGet(key)) kvSet(key, owner);
+      if (kvGet(key) !== owner) return false;
+      kvSet("scout.v1:" + sid, "1");
+      return true;
+    }).catch(() => false).finally(() => scoutChecks.delete(sid));
+    scoutChecks.set(sid, checking);
+  }
+  return scoutChecks.get(sid);
+}
+
 function startChildTransport(engine, { cwd, args, hooks, sid = null, scout = null }) {
   const env = { ...process.env, ...(sid ? agentEnvFor(sid) : {}), FORCE_COLOR: "0" };
   if (scout) return guardedScoutStart(engine.bin, cwd, env, {
-    ...scout, hooks, sandbox: AGENT_POLICY.codex.sandbox || "danger-full-access",
-    bind: owner => {
-      const key = "scout.owner.v1:" + sid;
-      if (!kvGet(key)) kvSet(key, owner);
-      return kvGet(key) === owner;
-    },
+    ...scout, hooks, sandbox: scout.readOnly ? "read-only" : AGENT_POLICY.codex.sandbox || "danger-full-access",
+    bind: owner => kvGet("scout.owner.v1:" + sid) === owner,
   });
   return launchChild(engine.bin, cwd, env, args, hooks);
 }
@@ -2702,7 +2716,9 @@ function runInflightTurn(engine, rt, sess, prompt, assistantId, userMessageId = 
   // vergeblich und fängt die Unterhaltung von vorn an.
   if (resumeId) rt[engine.conversation.rtField] = resumeId;
   const journalContext = ENGINES_WITH_JOURNAL_CONTEXT.has(engine.id) ? agentContextFor(rt.sid) : null;
-  let finalPrompt = engine.preparePrompt({ prompt, sid: rt.sid, email: sess?.user_email, userMessageId, resumeId });
+  // Only resume the authenticated Codex thread. Reconstructing from the
+  // local transcript would include messages rejected before turn/start.
+  let finalPrompt = opts.scout ? prompt : engine.preparePrompt({ prompt, sid: rt.sid, email: sess?.user_email, userMessageId, resumeId });
   // Codex has no system-prompt option for `exec`; the context goes ahead of
   // the prompt, marked as coming from the bridge.
   if (journalContext && engine.id === "codex") {
@@ -2911,7 +2927,7 @@ function runInflightTurn(engine, rt, sess, prompt, assistantId, userMessageId = 
         systemAppend: engine.id === "claude" ? journalContext : null,
         readOnly,
       });
-      proc = startChildTransport(engine, { cwd: spawnCwd, args, hooks, scout: opts.scout ? {prompt:finalPrompt,model:targetModel,resumeId} : null, sid: ENGINES_WITH_JOURNAL_CONTEXT.has(engine.id) ? rt.sid : null });
+      proc = startChildTransport(engine, { cwd: spawnCwd, args, hooks, scout: opts.scout ? {prompt:finalPrompt,model:targetModel,resumeId,readOnly} : null, sid: ENGINES_WITH_JOURNAL_CONTEXT.has(engine.id) ? rt.sid : null });
     }
   } catch (e) {
     // Without the wrap-up the queue would sit here forever: no inflight is ever
@@ -3107,8 +3123,12 @@ function handleSocket(ws) {
       const scoutKey = "scout.v1:" + sid;
       const markedScout = kvGet(scoutKey) === "1";
       const scout = markedScout || msg.scout === true;
-      if (scout && (msg.engine !== "codex" || sessionOrigin(sid).origin === "schedule")) {
+      if (scout && (!markedScout || msg.engine !== "codex" || sessionOrigin(sid).origin === "schedule")) {
         send({ type: "error", assistantMessageId: msg.assistantMessageId, message: "Scout needs a live Codex chat." });
+        return;
+      }
+      if (scout && readOnly) {
+        send({ type:"error", assistantMessageId:msg.assistantMessageId, message:"Read-only Scout turns are not supported. No process was started." });
         return;
       }
       const promptBytes = Buffer.byteLength(msg.content, "utf8");
@@ -3126,8 +3146,6 @@ function handleSocket(ws) {
         try { ws.close(); } catch {}
         return;
       }
-
-      if (scout && !markedScout) kvSet(scoutKey, "1");
 
       // Retry of a prompt we already accepted (mobile reconnect resends the
       // frame with the same ids). Report the outcome; never run it again.

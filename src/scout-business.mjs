@@ -18,10 +18,10 @@ function trusted(config) {
     !config.model_providers?.openai;
 }
 
-function identity(result) {
+function identity(result, accountId) {
   const a = result?.account;
-  if (a?.type !== "chatgpt" || !plans.has(a.planType) || !result.userId) return null;
-  return createHash("sha256").update(JSON.stringify([result.userId,a.email,a.workspaceName])).digest("hex");
+  if (a?.type !== "chatgpt" || !plans.has(a.planType) || !result.userId || typeof accountId !== "string" || !accountId.trim()) return null;
+  return createHash("sha256").update(JSON.stringify([result.userId,accountId])).digest("hex");
 }
 
 // Also fail closed on replacement of the login file during setup. Never
@@ -33,9 +33,9 @@ function loginStamp(env) {
   } catch (e) { if (e.code === "ENOENT") return "absent"; throw e; }
 }
 
-export function businessAvailable(bin,cwd,env) {
+export function businessAvailable(bin,cwd,env,bind = () => true) {
   return new Promise(resolve => {
-    try { connect(bin,cwd,env,{ probe:resolve }); } catch { resolve(false); }
+    try { connect(bin,cwd,env,{ probe:resolve, bind }); } catch { resolve(false); }
   });
 }
 
@@ -48,7 +48,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
   for (const key of ["OPENAI_API_KEY","CODEX_API_KEY","OPENAI_BASE_URL","OPENAI_API_BASE","CODEX_BASE_URL","CHATGPT_BASE_URL"]) delete clean[key];
   const flags = Object.entries(provider).flatMap(([k,v]) => ["-c", k+"="+JSON.stringify(v)]);
   const child = spawn(bin, ["app-server", ...flags], { cwd, env:clean, stdio:["pipe","pipe","ignore"] });
-  let done = false, buffer = "", step = 0, owner, stamp, threadId, turnId;
+  let done = false, buffer = "", step = 0, owner, user, stamp, threadId, turnId;
   const fail = () => finish("blocked");
   const timer = setTimeout(fail, probe ? 12000 : 60000);
   function finish(state) {
@@ -65,13 +65,16 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
   const send = msg => child.stdin.write(JSON.stringify(msg)+"\n");
   function request(method,params) { send({id:++step,method,params}); }
   const account = () => request("account/read",{refreshToken:false});
+  // account/read exposes the user but only a display name for the workspace.
+  // The authenticated usage snapshot supplies its stable ChatGPT account ID.
+  const workspace = () => request("account/rateLimits/read",{});
   const config = () => request("config/read",{cwd,includeLayers:false});
   const event = data => hooks.onLine(JSON.stringify(data));
   function handle(msg) {
     if (msg.method) {
       // No server-initiated permission, login or token refresh requests.
       if (msg.id != null) return fail();
-      if (msg.method === "account/updated" && owner) return fail();
+      if (msg.method === "account/updated" && user) return fail();
       const p = msg.params;
       if (!turnId || p?.threadId !== threadId || (p.turnId && p.turnId !== turnId)) return;
       if (msg.method === "item/started" || msg.method === "item/completed") {
@@ -98,31 +101,39 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         stamp = loginStamp(clean);
         account();
         break;
-      case 3: {
-        owner = identity(r);
-        if (!owner || stamp !== loginStamp(clean)) return fail();
+      case 3:
+        if (r.account?.type !== "chatgpt" || !plans.has(r.account.planType)) return fail();
+        user = r;
+        workspace();
+        break;
+      case 4: {
+        owner = identity(user,r.accountId);
+        if (!owner || stamp !== loginStamp(clean) || !bind(owner)) return fail();
         if (probe) return finish("ok");
-        if (!bind(owner)) return fail();
         const params = {cwd,approvalPolicy:"never",sandbox,modelProvider:"openai",config:provider};
         if (model && model !== "default") params.model = model;
         if (resumeId) request("thread/resume",{...params,threadId:resumeId,excludeTurns:true});
         else request("thread/start",params);
         break;
       }
-      case 4:
+      case 5:
         threadId = r.thread?.id;
         if (!threadId || (resumeId && resumeId !== threadId) || r.modelProvider !== "openai") return fail();
         config();
         break;
-      case 5:
+      case 6:
         if (!trusted(r.config)) return fail();
         account();
         break;
-      case 6:
-        if (identity(r) !== owner || loginStamp(clean) !== stamp || !bind(owner)) return fail();
+      case 7:
+        user = r;
+        workspace();
+        break;
+      case 8:
+        if (identity(user,r.accountId) !== owner || loginStamp(clean) !== stamp || !bind(owner)) return fail();
         request("turn/start",{threadId,input:[{type:"text",text:prompt,text_elements:[]}]});
         break;
-      case 7:
+      case 9:
         turnId = r.turn?.id;
         if (!turnId) return fail();
         event({type:"thread.started",thread_id:threadId});
