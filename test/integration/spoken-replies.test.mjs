@@ -319,6 +319,16 @@ createInterface({input:process.stdin}).on("line",line=>{
     const threadId=m.params.threadId;
     reply({turn:{id:"turn"}});
     out({method:"item/completed",params:{threadId,turnId:"turn",item:{type:"agentMessage",text:"answer"}}});
+    if(state==="lateText"){
+      const timer=setInterval(()=>{
+        if(readFileSync(${JSON.stringify(plan)},"utf8")!=="emitLater")return;
+        clearInterval(timer);
+        out({method:"item/completed",params:{threadId,turnId:"turn",item:{type:"agentMessage",text:"WITHHELD_AFTER_SWITCH"}}});
+        out({method:"turn/completed",params:{threadId,turn:{id:"turn",status:"completed"}}});
+        appendFileSync(${JSON.stringify(join(dir,"emitted"))},"1");
+      },25);
+      return;
+    }
     if(state==="child"||state==="childDone"){
       const sub=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"});
       appendFileSync(${JSON.stringify(join(dir,"child.pid"))},String(sub.pid));
@@ -510,6 +520,30 @@ createInterface({input:process.stdin}).on("line",line=>{
     const sessions=async()=> (await c.call("GET","/api/sessions")).body.sessions;
     assert.equal((await sessions()).find(r=>r.id===sid).scout,true);
     assert.equal((await c.call("GET","/api/sessions/"+sid+"/messages")).body.scout,true);
+    writeFileSync(plan,"lateText");
+    await c.prompt("liveSwitch","ok",guard);
+    await c.waitFor(f=>f.type==="chunk"&&f.assistantMessageId==="a-liveSwitch","verified channel");
+    const observer=await pairedClient(sid);
+    try {
+      await observer.send({type:"attach"});
+      await observer.waitFor(f=>f.type==="resumed"&&f.content==="answer","second verified channel");
+      writeFileSync(plan,"otherWorkspace");
+      assert.equal(await access(sid),false);
+      writeFileSync(plan,"emitLater");
+      for(let i=0;i<100&&!existsSync(join(dir,"emitted"));i++)await sleep(20);
+      assert.ok(existsSync(join(dir,"emitted")));
+      writeFileSync(plan,"business");
+      assert.equal(await access(sid),true);
+      const stored=(await c.call("GET","/api/sessions/"+sid+"/messages")).body.messages;
+      assert.ok(stored.some(m=>m.content.includes("WITHHELD_AFTER_SWITCH")));
+      for (const client of [c,observer]) {
+        await client.send({type:"ping"});
+        await client.waitFor(f=>f.type==="pong","delivery barrier");
+        assert.ok(!JSON.stringify(client.frames).includes("WITHHELD_AFTER_SWITCH"));
+      }
+      await c.send({type:"attach"});
+      await c.waitFor(f=>f.type==="resumed"&&f.content.includes("WITHHELD_AFTER_SWITCH"),"confirmed replay");
+    } finally {await observer.close();}
     const normalId=crypto.randomUUID();
     const normal=await pairedClient(normalId);
     try {
@@ -521,6 +555,14 @@ createInterface({input:process.stdin}).on("line",line=>{
       const before=await row();
       assert.equal(before.engine,"codex");
       assert.equal(before.scout,undefined);
+      writeFileSync(plan,"otherWorkspace");
+      const foreign=await sessions();
+      assert.ok(!foreign.some(r=>r.id===sid));
+      assert.ok(foreign.some(r=>r.id===normalId));
+      writeFileSync(plan,"business");
+      const visible=(await sessions()).find(r=>r.id===sid);
+      assert.ok(visible.scout);
+      assert.equal(visible.cwd,null);
       assert.equal(await access(normalId),false);
       assert.deepEqual(await row(),before);
       await normal.waitFor(f=>f.type==="chunk"&&f.text==="normal resume","normal continuation");

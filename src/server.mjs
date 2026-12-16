@@ -1286,6 +1286,7 @@ async function handleApi(req, res, u, auth) {
     const engine = getEngine("codex");
     const business = isUuid(sid) && sessionOrigin(sid).origin !== "schedule" &&
       !enginePolicyBlock(engine) && engine.isAvailable() && await scoutAccessFor(engine,sid,email);
+    if (!business && isUuid(sid) && ownsScoutReservation(sid,email)) revokeScout(runtime.get(sid));
     return json(res, 200, { ok: true, business: business === true });
   }
   if (path === "/api/engines" && req.method === "GET") {
@@ -1297,7 +1298,9 @@ async function handleApi(req, res, u, auth) {
   }
 
   if (path === "/api/sessions" && req.method === "GET") {
-    const rows = listSessions(email);
+    const all = listSessions(email);
+    const allowed = await historyFilter(all.map(r=>r.id),email);
+    const rows = all.filter(r=>allowed(r.id));
     return json(res, 200, {
       ok: true,
       sessions: rows.map((r) => ({
@@ -1305,7 +1308,7 @@ async function handleApi(req, res, u, auth) {
         ...(kvGet("scout.v1:" + r.id) === "1" ? { scout:true } : {}),
         title: kvGet("scout.v1:" + r.id) === "1" ? "Conduit Scout" : r.title,
         updatedAt: r.updated_at,
-        cwd: r.cwd || null,
+        cwd: kvGet("scout.v1:"+r.id)==="1" ? null : r.cwd || null,
         engine: r.engine || "claude",
         model: r.model || null,
         origin: r.origin === "schedule" ? "schedule" : "live",
@@ -2571,6 +2574,23 @@ const ENGINES_WITH_JOURNAL_CONTEXT = new Set(["claude", "codex"]);
 // adopt the current account, even on the first message of an empty chat.
 // Single-flight only while account/read is pending. Never cache the result
 // across checks. Per-session eligibility and turn-time checks stay separate.
+// Account probes share one local CLI identity. Invalidate all affected
+// subscribers, including sockets established before the account changed.
+// A later successful probe alone does not grant a socket access again.
+function revokeScout(rt) {
+  if (!rt?.scout) return;
+  rt.scoutRevision = (rt.scoutRevision || 0) + 1;
+  for (const ws of rt.subscribers) {
+    ws.scoutVerified = false;
+    ws.scoutPending = null;
+  }
+}
+function reconcileScoutSockets(owner) {
+  for (const [sid,rt] of runtime) {
+    if (rt.scout && (!owner || kvGet("scout.owner.v1:"+sid)!==owner)) revokeScout(rt);
+  }
+  return owner;
+}
 let scoutAccountProbe;
 function probeScoutOwner(engine) {
   if (!scoutAccountProbe) {
@@ -2578,7 +2598,7 @@ function probeScoutOwner(engine) {
     scoutAccountProbe = businessAvailable(engine.bin, sessionSpawnCwd(null), process.env, owner => {
       identity = owner;
       return true;
-    }).then(ok => ok ? identity : null).catch(() => null).finally(() => { scoutAccountProbe = null; });
+    }).then(ok => ok ? identity : null).catch(() => null).then(reconcileScoutSockets).finally(() => { scoutAccountProbe = null; });
   }
   return scoutAccountProbe;
 }
@@ -2589,6 +2609,7 @@ async function historyFilter(ids,email) {
   const engine = resolveEngine("codex");
   const owner = marked.size && engine.id==="codex" && !enginePolicyBlock(engine) && engine.isAvailable()
     ? await probeScoutOwner(engine) : null;
+  if (marked.size && !owner) reconcileScoutSockets(null);
   return id => {
     const marker=kvGet("scout.v1:"+id);
     if (!marked.has(id)) return marker === null;
@@ -3150,12 +3171,13 @@ function handleSocket(ws) {
       // Invalidate only the earlier frames of this socket before awaiting.
       const generation = stopping ? ++stopGeneration : stopGeneration;
       const stoppedTurn = stopping ? rt.inflight : null;
+      const revision = rt.scoutRevision;
       if (!ws.scoutCheck) {
         if (ws.scoutVerified) ws.scoutPending = { frames:[], bytes:0 };
         ws.scoutVerified = false;
         ws.scoutCheck = historyFilter([sid],email).then(allowed => {
           const pending = ws.scoutPending;
-          if (!allowed(sid) || pending?.overflow || !rt.subscribers.has(ws)) return false;
+          if (revision !== rt.scoutRevision || !allowed(sid) || pending?.overflow || !rt.subscribers.has(ws)) return false;
           ws.scoutVerified = true;
           for (const data of pending?.frames || []) {
             try { ws.send(data); } catch {}
@@ -3165,7 +3187,7 @@ function handleSocket(ws) {
           ws.scoutPending = ws.scoutCheck = null;
         });
       }
-      if (!(await ws.scoutCheck) || !rt.subscribers.has(ws) || generation !== stopGeneration ||
+      if (!(await ws.scoutCheck) || revision !== rt.scoutRevision || !rt.subscribers.has(ws) || generation !== stopGeneration ||
           (stopping && stoppedTurn !== rt.inflight)) {
         send({type:"error",assistantMessageId:msg.assistantMessageId,message:"Scout access unavailable."});
         return;
