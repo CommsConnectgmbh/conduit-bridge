@@ -321,11 +321,12 @@ createInterface({input:process.stdin}).on("line",line=>{
     out({method:"item/completed",params:{threadId,turnId:"turn",item:{type:"agentMessage",text:"answer"}}});
     if(state==="lateText"){
       const timer=setInterval(()=>{
-        if(readFileSync(${JSON.stringify(plan)},"utf8")!=="emitLater")return;
+        const state=readFileSync(${JSON.stringify(plan)},"utf8");
+        if(!state.startsWith("emitLater"))return;
         clearInterval(timer);
-        out({method:"item/completed",params:{threadId,turnId:"turn",item:{type:"agentMessage",text:"WITHHELD_AFTER_SWITCH"}}});
+        out({method:"item/completed",params:{threadId,turnId:"turn",item:{type:"agentMessage",text:"WITHHELD_"+state}}});
         out({method:"turn/completed",params:{threadId,turn:{id:"turn",status:"completed"}}});
-        appendFileSync(${JSON.stringify(join(dir,"emitted"))},"1");
+        appendFileSync(${JSON.stringify(join(dir,"emitted"))},state);
       },25);
       return;
     }
@@ -520,30 +521,56 @@ createInterface({input:process.stdin}).on("line",line=>{
     const sessions=async()=> (await c.call("GET","/api/sessions")).body.sessions;
     assert.equal((await sessions()).find(r=>r.id===sid).scout,true);
     assert.equal((await c.call("GET","/api/sessions/"+sid+"/messages")).body.scout,true);
+    const concurrentId=crypto.randomUUID();
+    assert.equal(await access(concurrentId),true);
+    for(const trigger of ["HTTP","CLI"]) {
     writeFileSync(plan,"lateText");
-    await c.prompt("liveSwitch","ok",guard);
-    await c.waitFor(f=>f.type==="chunk"&&f.assistantMessageId==="a-liveSwitch","verified channel");
+    const key="liveSwitch"+trigger, marker="WITHHELD_emitLater"+trigger;
+    await c.prompt(key,"ok",guard);
+    await c.waitFor(f=>f.type==="chunk"&&f.assistantMessageId==="a-"+key,"verified channel");
     const observer=await pairedClient(sid);
     try {
       await observer.send({type:"attach"});
       await observer.waitFor(f=>f.type==="resumed"&&f.content==="answer","second verified channel");
-      writeFileSync(plan,"otherWorkspace");
-      assert.equal(await access(sid),false);
-      writeFileSync(plan,"emitLater");
-      for(let i=0;i<100&&!existsSync(join(dir,"emitted"));i++)await sleep(20);
-      assert.ok(existsSync(join(dir,"emitted")));
+      const offset=c.frames.length;
+      if (trigger==="HTTP") {
+        writeFileSync(plan,"otherWorkspace");
+        assert.equal(await access(sid),false);
+      } else {
+        const concurrent=await pairedClient(concurrentId);
+        try {
+          // The preflight identity is still correct. Only account/read
+          // after thread/start in the turn itself sees the switch.
+          writeFileSync(plan,"switch");
+          await concurrent.prompt("switchInTurn","ok",guard);
+          assert.equal((await concurrent.waitFor(isTerminal("a-switchInTurn"),"internal refusal")).type,"error");
+        } finally {await concurrent.close();}
+      }
+      await observer.waitFor(f=>f.type==="scout_locked","second locked");
+      await c.waitFor(f=>f.type==="scout_locked"&&c.frames.indexOf(f)>=offset,"first locked");
+      const signal="emitLater"+trigger, emitted=join(dir,"emitted");
+      writeFileSync(plan,signal);
+      for(let i=0;i<100&&(!existsSync(emitted)||!readFileSync(emitted,"utf8").includes(signal));i++)await sleep(20);
+      assert.ok(readFileSync(emitted,"utf8").includes(signal));
+      // No intervening HTTP request. Reattach one observer after the
+      // switch to prove the late bytes really reached the bridge.
       writeFileSync(plan,"business");
-      assert.equal(await access(sid),true);
-      const stored=(await c.call("GET","/api/sessions/"+sid+"/messages")).body.messages;
-      assert.ok(stored.some(m=>m.content.includes("WITHHELD_AFTER_SWITCH")));
-      for (const client of [c,observer]) {
+      const fresh=await pairedClient(sid);
+      try {
+        await fresh.send({type:"attach"});
+        await fresh.waitFor(f=>f.type==="resumed"&&f.content.includes(marker),"authorized delivery");
+      } finally {await fresh.close();}
+      if(trigger==="HTTP")assert.equal(await access(sid),true);
+      for(const client of [c,observer]){
+        const before=client.frames.length;
         await client.send({type:"ping"});
-        await client.waitFor(f=>f.type==="pong","delivery barrier");
-        assert.ok(!JSON.stringify(client.frames).includes("WITHHELD_AFTER_SWITCH"));
+        await client.waitFor(f=>f.type==="pong"&&client.frames.indexOf(f)>=before,"delivery barrier");
+        assert.ok(!JSON.stringify(client.frames).includes(marker));
       }
       await c.send({type:"attach"});
-      await c.waitFor(f=>f.type==="resumed"&&f.content.includes("WITHHELD_AFTER_SWITCH"),"confirmed replay");
+      await c.waitFor(f=>f.type==="resumed"&&f.content.includes(marker),"confirmed replay");
     } finally {await observer.close();}
+    }
     const normalId=crypto.randomUUID();
     const normal=await pairedClient(normalId);
     try {
@@ -570,8 +597,10 @@ createInterface({input:process.stdin}).on("line",line=>{
       assert.equal(await access(normalId),false);
       await normal.prompt("N3","ok",guard);
       assert.equal((await normal.waitFor(isTerminal("a-N3"),"cannot adopt history")).type,"error");
-      const transcript=(await c.call("GET","/api/sessions/"+normalId+"/messages")).body;
+      const transcript=(await normal.call("GET","/api/sessions/"+normalId+"/messages")).body;
       assert.equal(transcript.scout,undefined);
+      assert.equal((await normal.call("DELETE","/api/scout/sessions/"+normalId)).body.error,"not a Scout chat");
+      assert.deepEqual((await normal.call("GET","/api/sessions/"+normalId+"/messages")).body,transcript);
       assert.ok(transcript.messages.some(m=>m.content==="normal resume"));
     } finally {await normal.close();}
     const del=async id=>(await c.call("DELETE","/api/sessions/"+id)).body;
@@ -622,7 +651,7 @@ createInterface({input:process.stdin}).on("line",line=>{
     assert.equal((await del(emptyId)).error,"Scout access unavailable");
     writeFileSync(plan,"business");
     assert.equal(await access(emptyId),true);
-    assert.equal((await del(emptyId)).ok,true);
+    assert.equal((await c.call("DELETE","/api/scout/sessions/"+emptyId)).body.ok,true);
     const other = await pairedClient(emptyId);
     try {
       assert.equal((await other.call("GET","/api/scout/access?sid="+emptyId)).body.business,false);

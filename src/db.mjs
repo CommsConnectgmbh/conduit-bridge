@@ -599,12 +599,18 @@ export function reserveScoutSession(sid, principal, account) {
 
 // Commit the owner-scoped delete, cascading history deletion and ID
 // retirement together. A process exit between statements rolls back all.
-export function deleteSession(sid, email, principal, discardedKey) {
+export function deleteSession(sid, email, principal, discardedKey, scoutOnly = false) {
   db.exec("BEGIN IMMEDIATE");
   try {
     const marker = "scout.v1:" + sid;
     const state = kvGet(marker);
     const owner = sessionOwner(sid);
+    // A client-side Scout id may be stale or point at a normal chat.
+    // Check alongside deletion under the same immediate transaction.
+    if (scoutOnly && owner !== null && state !== "1") {
+      db.exec("COMMIT");
+      return {changes:0, empty:false, conflict:true};
+    }
     const empty = owner === null && state === "1" && !!principal &&
       kvGet("scout.principal.v1:" + sid) === principal;
     const changes = owner === email ? Q.deleteSession.run(sid, email).changes : 0;

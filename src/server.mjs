@@ -1448,7 +1448,8 @@ async function handleApi(req, res, u, auth) {
     });
   }
 
-  const m = path.match(/^\/api\/sessions\/([0-9a-f-]+)(\/messages|\/inflight)?$/i);
+  const scoutDelete = req.method === "DELETE" && path.match(/^\/api\/scout\/sessions\/([0-9a-f-]+)$/i);
+  const m = scoutDelete || path.match(/^\/api\/sessions\/([0-9a-f-]+)(\/messages|\/inflight)?$/i);
   if (m) {
     const sid = m[1];
     const isMessages = m[2] === "/messages";
@@ -1529,7 +1530,8 @@ async function handleApi(req, res, u, auth) {
     }
     if (!isMessages && req.method === "DELETE") {
       const r = deleteSession(sid, email, reservationOwner(sid, email),
-        isUuid(sid) ? discardedDraftKey(sid, email) : null);
+        isUuid(sid) ? discardedDraftKey(sid, email) : null, !!scoutDelete);
+      if (r.conflict) return json(res,409,{ok:false,error:"not a Scout chat"});
       // Do not tear down any runtime unless the authenticated owner
       // successfully deleted the session or its own empty reservation.
       const { empty } = r;
@@ -2581,6 +2583,9 @@ function revokeScout(rt) {
   if (!rt?.scout) return;
   rt.scoutRevision = (rt.scoutRevision || 0) + 1;
   for (const ws of rt.subscribers) {
+    if (ws.scoutVerified || ws.scoutPending) {
+      try { ws.send(JSON.stringify({type:"scout_locked"})); } catch {}
+    }
     ws.scoutVerified = false;
     ws.scoutPending = null;
   }
@@ -2592,13 +2597,19 @@ function reconcileScoutSockets(owner) {
   return owner;
 }
 let scoutAccountProbe;
+let scoutAccessGeneration = 0;
+function scoutBindingLost() {
+  scoutAccessGeneration++;
+  reconcileScoutSockets(null);
+}
 function probeScoutOwner(engine) {
   if (!scoutAccountProbe) {
     let identity;
+    const generation = scoutAccessGeneration;
     scoutAccountProbe = businessAvailable(engine.bin, sessionSpawnCwd(null), process.env, owner => {
       identity = owner;
       return true;
-    }).then(ok => ok ? identity : null).catch(() => null).then(reconcileScoutSockets).finally(() => { scoutAccountProbe = null; });
+    }).then(ok => ok && generation === scoutAccessGeneration ? identity : null).catch(() => null).then(reconcileScoutSockets).finally(() => { scoutAccountProbe = null; });
   }
   return scoutAccountProbe;
 }
@@ -2652,7 +2663,12 @@ function startChildTransport(engine, { cwd, args, hooks, sid = null, scout = nul
   if (scout) return guardedScoutStart(engine.bin, cwd, env, {
     // Briefings and tasks may contain untrusted text. Task edits go via
     // the paired app API, never through an unrestricted shell.
-    ...scout, hooks, sandbox: "read-only",
+    ...scout, sandbox: "read-only",
+    hooks: { ...hooks, onFailure(message) {
+      // Only a generic terminal status goes out before revocation. A
+      // private CLI may detect account loss without any HTTP probe.
+      try { hooks.onFailure(message); } finally { scoutBindingLost(); }
+    } },
     bind: owner => kvGet("scout.owner.v1:" + sid) === owner,
   });
   return launchChild(engine.bin, cwd, env, args, hooks);
@@ -3031,6 +3047,7 @@ function runInflightTurn(engine, rt, sess, prompt, assistantId, userMessageId = 
   } catch (e) {
     // Without the wrap-up the queue would sit here forever: no inflight is ever
     // created, so nothing later calls maybeFlushQueue.
+    if (opts.scout) scoutBindingLost();
     inflight.errorMsg = opts.scout ? "Scout could not verify the local Business profile." : engine.messages.spawnFailed(e.message);
     recordTurnEnd(rt, inflight, "error", { error: inflight.errorMsg, kind: "spawn" });
     broadcast(rt, { type: "error", message: inflight.errorMsg, assistantMessageId: assistantId, turnStatus: "error" });
