@@ -272,7 +272,7 @@ config.otel={exporter:"none",trace_exporter:"none",metrics_exporter:"none",log_u
 config.analytics={enabled:false};
 config.notify=[];
 config.web_search="disabled";
-config.features={apps:false,plugins:false,memories:false};
+config.features={apps:false, plugins:false, memories:false, shell_tool:false, unified_exec:false, shell_snapshot:false, view_image:false, image_generation:false, multi_agent:false, multi_agent_v2:false, tool_suggest:false, remote_plugin:false};
 config.mcp_servers={};
 if(!args.includes("mcp_servers={}")||!args.includes('web_search="disabled"')||
    !Object.keys(config.features).every(k=>args.includes("features."+k+"=false")))process.exit(11);
@@ -292,6 +292,10 @@ createInterface({input:process.stdin}).on("line",line=>{
     if(opened!==!!m.params.threadId)process.exit(12);
     reply({data:opened&&state==="lateMcp"?[{name:"external"}]:[]});
   }
+  if(m.method==="skills/list"){
+    if(m.params.cwds[0]!==process.env.HOME||!m.params.forceReload)process.exit(13);
+    reply({data:[{skills:opened&&state==="privateSkill"?[{scope:"user",enabled:true}]:[],errors:[]}]});
+  }
   if(m.method==="hooks/list"){
     if(opened ? !m.params.threadId : !m.params.cwds?.length)process.exit(8);
     const hooks=state==="newHook"||opened&&state==="lateHook"?[{handlerType:"command",trustStatus:"trusted",eventName:"stop",enabled:true}]:[];
@@ -301,7 +305,7 @@ createInterface({input:process.stdin}).on("line",line=>{
   if(m.method==="account/read" && state!=="hold")setTimeout(()=>reply({userId:state==="otherUser"||opened&&state==="switch"?"second":"first",account:{type:"chatgpt",workspaceName:"Same",planType:state==="unknown"?"unknown":"business"}}),state==="delayed"?900:0);
   if(m.method==="account/rateLimits/read")reply({accountId:state==="noWorkspace"?null:state==="otherWorkspace"?"two":"one"});
   if(m.method==="thread/start"||m.method==="thread/resume"){
-    if(m.params.config.features.apps!==false||JSON.stringify(m.params.config.mcp_servers)!=="{}"||m.params.sandbox!=="read-only")process.exit(10);
+    if(m.params.cwd!==process.env.HOME||m.params.config.features.shell_tool!==false||m.params.config.features.apps!==false||JSON.stringify(m.params.config.mcp_servers)!=="{}"||m.params.sandbox!=="read-only")process.exit(10);
     if(m.params.config.project_doc_max_bytes!==0||JSON.stringify(m.params.config.notify)!=="[]")process.exit(7);
     if(m.params.modelProvider!=="openai"||m.params.config.openai_base_url!==config.openai_base_url)process.exit(4);
     if(["switch","redirect","lateHook","unverifiedCli"].includes(state))appendFileSync(${JSON.stringify(invoked)},state+" "+m.method+"\\n");
@@ -406,6 +410,10 @@ createInterface({input:process.stdin}).on("line",line=>{
     writeFileSync(plan,"newHook");
     assert.equal(await access(crypto.randomUUID()),false);
     assert.doesNotMatch(readFileSync(invoked,"utf8"),/TAG:G10/);
+    writeFileSync(plan,"privateSkill");
+    await c.prompt("privateSkill","ok",guard);
+    assert.equal((await c.waitFor(isTerminal("a-privateSkill"),"private skill")).type,"error");
+    assert.doesNotMatch(readFileSync(invoked,"utf8"),/TAG:privateSkill/);
     writeFileSync(plan,"lateMcp");
     await c.prompt("lateMcp","ok",guard);
     assert.equal((await c.waitFor(isTerminal("a-lateMcp"),"late server")).type,"error");

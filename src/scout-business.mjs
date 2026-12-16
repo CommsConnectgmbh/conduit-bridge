@@ -2,8 +2,8 @@
 // and message all use that process. No login changes, no credentials in argv.
 import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { statSync, readFileSync, realpathSync, readlinkSync, lstatSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdtempSync, rmSync, statSync, readFileSync, realpathSync, readlinkSync, lstatSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 const plans = new Set(["business", "team", "self_serve_business", "self_serve_business_prolite"]);
@@ -18,7 +18,7 @@ const telemetry = {
   log_user_prompt:false, log_agent_responses:false, log_sse_deltas:false,
   log_guardian_assessments:false,
 };
-const isolated = { apps:false, plugins:false, memories:false };
+const isolated = { apps:false, plugins:false, memories:false, shell_tool:false, unified_exec:false, shell_snapshot:false, view_image:false, image_generation:false, multi_agent:false, multi_agent_v2:false, tool_suggest:false, remote_plugin:false };
 const overrides = {
   mcp_servers:{}, web_search:"disabled",
   ...Object.fromEntries(Object.keys(isolated).map(k=>["features."+k,false])),
@@ -139,7 +139,17 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
   for (const key of ["OPENAI_API_KEY","CODEX_API_KEY","OPENAI_BASE_URL","OPENAI_API_BASE","CODEX_BASE_URL","CHATGPT_BASE_URL"]) delete clean[key];
   for (const key of Object.keys(clean)) if (key.startsWith("OTEL_")) delete clean[key];
   const flags = Object.entries(overrides).flatMap(([k,v]) => ["-c", k+"="+JSON.stringify(v)]);
-  const child = spawn(bin, ["app-server", ...flags], { cwd, detached:true, env:clean, stdio:["pipe","pipe","ignore"] });
+  // The host's .agents/skills and project directories must be outside
+  // discovery. Keep the native CLI login/profile, never copy credentials.
+  cwd = mkdtempSync(join(realpathSync(tmpdir()),"conduit-scout-"));
+  clean.HOME = cwd;
+  clean.CODEX_HOME = policy.home;
+  const cleanup = () => { try { rmSync(cwd,{recursive:true,force:true}); } catch {} };
+  let child;
+  try {
+    child = spawn(bin, ["app-server", ...flags], { cwd, detached:true, env:clean, stdio:["pipe","pipe","ignore"] });
+  } catch (e) { cleanup(); throw e; }
+  child.once("close", cleanup);
   let done = false, buffer = "", step = 0, owner, user, stamp, threadId, turnId, usage;
   const fail = () => finish("blocked");
   const timer = setTimeout(fail, probe ? 12000 : 60000);
@@ -161,6 +171,9 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
   function request(method,params) { send({id:++step,method,params}); }
   // Config alone can miss plugin-managed servers. Check the actual inventory
   // both before opening the thread and for this specific start or resume.
+  const skills = () => request("skills/list",{cwds:[cwd],forceReload:true});
+  const systemOnly = r => r.data?.length === 1 && r.data[0].errors?.length === 0 &&
+    r.data[0].skills.every(s=>s.scope === "system" || s.enabled === false);
   const noServers = r => Array.isArray(r.data) && !r.data.length && r.nextCursor == null;
   const account = () => request("account/read",{refreshToken:false});
   // account/read exposes the user but only a display name for the workspace.
@@ -204,19 +217,23 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         break;
       case 3:
         if (!noServers(r)) return fail();
-        request("hooks/list",{cwds:[cwd]});
+        skills();
         break;
       case 4:
+        if (!systemOnly(r)) return fail();
+        request("hooks/list",{cwds:[cwd]});
+        break;
+      case 5:
         if (!approvedHooks(r,policy)) return fail();
         stamp = loginStamp(clean);
         account();
         break;
-      case 5:
+      case 6:
         if (r.account?.type !== "chatgpt" || !plans.has(r.account.planType)) return fail();
         user = r;
         workspace();
         break;
-      case 6: {
+      case 7: {
         owner = identity(user,r.accountId);
         if (!owner || (policy.owner && policy.owner !== owner) || !policy.valid() || stamp !== loginStamp(clean) || !bind(owner)) return fail();
         if (probe) return finish("ok");
@@ -226,32 +243,36 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         else request("thread/start",params);
         break;
       }
-      case 7:
+      case 8:
         threadId = r.thread?.id;
         if (!threadId || (resumeId && resumeId !== threadId) || r.modelProvider !== "openai") return fail();
         config();
         break;
-      case 8:
+      case 9:
         if (!trusted(r.config)) return fail();
         request("mcpServerStatus/list",{threadId});
         break;
-      case 9:
+      case 10:
         if (!noServers(r)) return fail();
+        skills();
+        break;
+      case 11:
+        if (!systemOnly(r)) return fail();
         request("hooks/list",{threadId});
         break;
-      case 10:
+      case 12:
         if (!approvedHooks(r,policy)) return fail();
         account();
         break;
-      case 11:
+      case 13:
         user = r;
         workspace();
         break;
-      case 12:
+      case 14:
         if (!policy.valid() || identity(user,r.accountId) !== owner || loginStamp(clean) !== stamp || !bind(owner)) return fail();
         request("turn/start",{threadId,input:[{type:"text",text:prompt,text_elements:[]}]});
         break;
-      case 13:
+      case 15:
         turnId = r.turn?.id;
         if (!turnId) return fail();
         event({type:"thread.started",thread_id:threadId});
