@@ -18,7 +18,10 @@ const telemetry = {
   log_user_prompt:false, log_agent_responses:false, log_sse_deltas:false,
   log_guardian_assessments:false,
 };
+const isolated = { apps:false, plugins:false, memories:false };
 const overrides = {
+  mcp_servers:{}, web_search:"disabled",
+  ...Object.fromEntries(Object.keys(isolated).map(k=>["features."+k,false])),
   ...provider, project_doc_max_bytes:0, notify:[], "analytics.enabled":false,
   ...Object.fromEntries(Object.entries(telemetry).map(([k,v])=>["otel."+k,v])),
 };
@@ -26,6 +29,9 @@ const overrides = {
 function trusted(config) {
   return Object.entries(provider).every(([k,v]) => config?.[k] === v) &&
     !config.model_providers?.openai && config.project_doc_max_bytes === 0 &&
+    config.web_search === "disabled" && config.mcp_servers != null &&
+    Object.keys(config.mcp_servers).length === 0 && !Object.keys(config.plugins || {}).length &&
+    Object.keys(isolated).every(k=>config.features?.[k] === false) &&
     !config.instructions && !config.developer_instructions && !config.model_instructions_file &&
     !config.compact_prompt && !config.experimental_compact_prompt_file &&
     Array.isArray(config.notify) && config.notify.length === 0 &&
@@ -126,13 +132,14 @@ export function guardedScoutStart(bin,cwd,env,options) {
 }
 
 function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
+  // Only POSIX process groups support the required tree-wide stop.
+  if (process.platform === "win32") throw Error("Scout requires POSIX process groups");
   const clean = { ...env };
   const policy = hookPolicy(clean);
   for (const key of ["OPENAI_API_KEY","CODEX_API_KEY","OPENAI_BASE_URL","OPENAI_API_BASE","CODEX_BASE_URL","CHATGPT_BASE_URL"]) delete clean[key];
   for (const key of Object.keys(clean)) if (key.startsWith("OTEL_")) delete clean[key];
   const flags = Object.entries(overrides).flatMap(([k,v]) => ["-c", k+"="+JSON.stringify(v)]);
-  const group = process.platform !== "win32";
-  const child = spawn(bin, ["app-server", ...flags], { cwd, detached:group, env:clean, stdio:["pipe","pipe","ignore"] });
+  const child = spawn(bin, ["app-server", ...flags], { cwd, detached:true, env:clean, stdio:["pipe","pipe","ignore"] });
   let done = false, buffer = "", step = 0, owner, user, stamp, threadId, turnId, usage;
   const fail = () => finish("blocked");
   const timer = setTimeout(fail, probe ? 12000 : 60000);
@@ -141,7 +148,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
     done = true;
     clearTimeout(timer);
     child.stdin.end();
-    if (group && child.pid) {
+    if (child.pid) {
       // Only this turn's isolated process group, never another CLI session.
       try { process.kill(-child.pid,"SIGKILL"); } catch { child.kill("SIGKILL"); }
     } else child.kill("SIGKILL");
@@ -152,6 +159,9 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
   }
   const send = msg => child.stdin.write(JSON.stringify(msg)+"\n");
   function request(method,params) { send({id:++step,method,params}); }
+  // Config alone can miss plugin-managed servers. Check the actual inventory
+  // both before opening the thread and for this specific start or resume.
+  const noServers = r => Array.isArray(r.data) && !r.data.length && r.nextCursor == null;
   const account = () => request("account/read",{refreshToken:false});
   // account/read exposes the user but only a display name for the workspace.
   // The authenticated usage snapshot supplies its stable ChatGPT account ID.
@@ -190,50 +200,58 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         break;
       case 2:
         if (!trusted(r.config)) return fail();
-        request("hooks/list",{cwds:[cwd]});
+        request("mcpServerStatus/list",{});
         break;
       case 3:
+        if (!noServers(r)) return fail();
+        request("hooks/list",{cwds:[cwd]});
+        break;
+      case 4:
         if (!approvedHooks(r,policy)) return fail();
         stamp = loginStamp(clean);
         account();
         break;
-      case 4:
+      case 5:
         if (r.account?.type !== "chatgpt" || !plans.has(r.account.planType)) return fail();
         user = r;
         workspace();
         break;
-      case 5: {
+      case 6: {
         owner = identity(user,r.accountId);
         if (!owner || (policy.owner && policy.owner !== owner) || !policy.valid() || stamp !== loginStamp(clean) || !bind(owner)) return fail();
         if (probe) return finish("ok");
-        const params = {cwd,approvalPolicy:"never",sandbox,modelProvider:"openai",config:{...provider,project_doc_max_bytes:0,notify:[],otel:telemetry,analytics:{enabled:false}}};
+        const params = {cwd,approvalPolicy:"never",sandbox,modelProvider:"openai",config:{...provider,mcp_servers:{},features:isolated,web_search:"disabled",project_doc_max_bytes:0,notify:[],otel:telemetry,analytics:{enabled:false}}};
         if (model && model !== "default") params.model = model;
         if (resumeId) request("thread/resume",{...params,threadId:resumeId,excludeTurns:true});
         else request("thread/start",params);
         break;
       }
-      case 6:
+      case 7:
         threadId = r.thread?.id;
         if (!threadId || (resumeId && resumeId !== threadId) || r.modelProvider !== "openai") return fail();
         config();
         break;
-      case 7:
+      case 8:
         if (!trusted(r.config)) return fail();
+        request("mcpServerStatus/list",{threadId});
+        break;
+      case 9:
+        if (!noServers(r)) return fail();
         request("hooks/list",{threadId});
         break;
-      case 8:
+      case 10:
         if (!approvedHooks(r,policy)) return fail();
         account();
         break;
-      case 9:
+      case 11:
         user = r;
         workspace();
         break;
-      case 10:
+      case 12:
         if (!policy.valid() || identity(user,r.accountId) !== owner || loginStamp(clean) !== stamp || !bind(owner)) return fail();
         request("turn/start",{threadId,input:[{type:"text",text:prompt,text_elements:[]}]});
         break;
-      case 11:
+      case 13:
         turnId = r.turn?.id;
         if (!turnId) return fail();
         event({type:"thread.started",thread_id:threadId});

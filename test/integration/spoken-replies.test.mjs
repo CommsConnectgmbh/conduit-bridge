@@ -271,6 +271,11 @@ for(const [k,v] of Object.entries(config))if(!args.includes(k+"="+JSON.stringify
 config.otel={exporter:"none",trace_exporter:"none",metrics_exporter:"none",log_user_prompt:false,log_agent_responses:false,log_sse_deltas:false,log_guardian_assessments:false};
 config.analytics={enabled:false};
 config.notify=[];
+config.web_search="disabled";
+config.features={apps:false,plugins:false,memories:false};
+config.mcp_servers={};
+if(!args.includes("mcp_servers={}")||!args.includes('web_search="disabled"')||
+   !Object.keys(config.features).every(k=>args.includes("features."+k+"=false")))process.exit(11);
 config.project_doc_max_bytes=0;
 if(!args.includes("project_doc_max_bytes=0"))process.exit(9);
 if(!args.includes("notify=[]"))process.exit(6);
@@ -283,6 +288,10 @@ createInterface({input:process.stdin}).on("line",line=>{
   const state=readFileSync(${JSON.stringify(plan)},"utf8");
   const reply=result=>out({id:m.id,result});
   if(m.method==="initialize")reply({userAgent:state==="unverifiedCli"?"conduit_scout/0.177.40":"conduit_scout/0.177.4"});
+  if(m.method==="mcpServerStatus/list"){
+    if(opened!==!!m.params.threadId)process.exit(12);
+    reply({data:opened&&state==="lateMcp"?[{name:"external"}]:[]});
+  }
   if(m.method==="hooks/list"){
     if(opened ? !m.params.threadId : !m.params.cwds?.length)process.exit(8);
     const hooks=state==="newHook"||opened&&state==="lateHook"?[{handlerType:"command",trustStatus:"trusted",eventName:"stop",enabled:true}]:[];
@@ -292,7 +301,7 @@ createInterface({input:process.stdin}).on("line",line=>{
   if(m.method==="account/read" && state!=="hold")setTimeout(()=>reply({userId:state==="otherUser"||opened&&state==="switch"?"second":"first",account:{type:"chatgpt",workspaceName:"Same",planType:state==="unknown"?"unknown":"business"}}),state==="delayed"?900:0);
   if(m.method==="account/rateLimits/read")reply({accountId:state==="noWorkspace"?null:state==="otherWorkspace"?"two":"one"});
   if(m.method==="thread/start"||m.method==="thread/resume"){
-    if(m.params.sandbox!=="read-only")process.exit(10);
+    if(m.params.config.features.apps!==false||JSON.stringify(m.params.config.mcp_servers)!=="{}"||m.params.sandbox!=="read-only")process.exit(10);
     if(m.params.config.project_doc_max_bytes!==0||JSON.stringify(m.params.config.notify)!=="[]")process.exit(7);
     if(m.params.modelProvider!=="openai"||m.params.config.openai_base_url!==config.openai_base_url)process.exit(4);
     if(["switch","redirect","lateHook","unverifiedCli"].includes(state))appendFileSync(${JSON.stringify(invoked)},state+" "+m.method+"\\n");
@@ -397,6 +406,10 @@ createInterface({input:process.stdin}).on("line",line=>{
     writeFileSync(plan,"newHook");
     assert.equal(await access(crypto.randomUUID()),false);
     assert.doesNotMatch(readFileSync(invoked,"utf8"),/TAG:G10/);
+    writeFileSync(plan,"lateMcp");
+    await c.prompt("lateMcp","ok",guard);
+    assert.equal((await c.waitFor(isTerminal("a-lateMcp"),"late server")).type,"error");
+    assert.doesNotMatch(readFileSync(invoked,"utf8"),/TAG:lateMcp/);
     writeFileSync(plan,"privateInstructions");
     await c.prompt("privateInstructions","ok",guard);
     assert.equal((await c.waitFor(isTerminal("a-privateInstructions"),"private config")).type,"error");
@@ -548,4 +561,21 @@ test("Scout refuses private global rules, unreviewed hooks and incomplete profil
       rmSync(path,{recursive:true});
     }
   } finally { rmSync(home,{recursive:true,force:true}); }
+});
+
+test("Scout refuses Windows before spawning the CLI for probe, start or resume", async()=>{
+  const {businessAvailable,guardedScoutStart}=await import("../../src/scout-business.mjs");
+  const home=mkdtempSync(join(tmpdir(),"scout-platform-"));
+  const platform=Object.getOwnPropertyDescriptor(process,"platform");
+  const env={...process.env,CODEX_HOME:home};
+  try {
+    Object.defineProperty(process,"platform",{value:"win32"});
+    assert.equal(await businessAvailable(process.execPath,home,env),false);
+    for(const resumeId of [undefined,"test"]) {
+      assert.throws(()=>guardedScoutStart(process.execPath,home,env,{resumeId}),/POSIX process groups/);
+    }
+  } finally {
+    Object.defineProperty(process,"platform",platform);
+    rmSync(home,{recursive:true,force:true});
+  }
 });
