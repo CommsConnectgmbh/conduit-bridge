@@ -19,13 +19,14 @@ const telemetry = {
   log_guardian_assessments:false,
 };
 const overrides = {
-  ...provider, notify:[], "analytics.enabled":false,
+  ...provider, project_doc_max_bytes:0, notify:[], "analytics.enabled":false,
   ...Object.fromEntries(Object.entries(telemetry).map(([k,v])=>["otel."+k,v])),
 };
 
 function trusted(config) {
   return Object.entries(provider).every(([k,v]) => config?.[k] === v) &&
-    !config.model_providers?.openai && Array.isArray(config.notify) && config.notify.length === 0 &&
+    !config.model_providers?.openai && config.project_doc_max_bytes === 0 &&
+    Array.isArray(config.notify) && config.notify.length === 0 &&
     config.analytics?.enabled === false &&
     Object.entries(telemetry).every(([k,v]) => config.otel?.[k] === v);
 }
@@ -185,7 +186,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         owner = identity(user,r.accountId);
         if (!owner || stamp !== loginStamp(clean) || !bind(owner)) return fail();
         if (probe) return finish("ok");
-        const params = {cwd,approvalPolicy:"never",sandbox,modelProvider:"openai",config:{...provider,notify:[],otel:telemetry,analytics:{enabled:false}}};
+        const params = {cwd,approvalPolicy:"never",sandbox,modelProvider:"openai",config:{...provider,project_doc_max_bytes:0,notify:[],otel:telemetry,analytics:{enabled:false}}};
         if (model && model !== "default") params.model = model;
         if (resumeId) request("thread/resume",{...params,threadId:resumeId,excludeTurns:true});
         else request("thread/start",params);

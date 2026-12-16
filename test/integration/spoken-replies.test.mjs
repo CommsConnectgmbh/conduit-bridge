@@ -271,6 +271,8 @@ for(const [k,v] of Object.entries(config))if(!args.includes(k+"="+JSON.stringify
 config.otel={exporter:"none",trace_exporter:"none",metrics_exporter:"none",log_user_prompt:false,log_agent_responses:false,log_sse_deltas:false,log_guardian_assessments:false};
 config.analytics={enabled:false};
 config.notify=[];
+config.project_doc_max_bytes=0;
+if(!args.includes("project_doc_max_bytes=0"))process.exit(9);
 if(!args.includes("notify=[]"))process.exit(6);
 for(const [k,v] of Object.entries(config.otel))if(!args.includes("otel."+k+"="+JSON.stringify(v)))process.exit(4);
 if(!args.includes("analytics.enabled=false")||Object.keys(process.env).some(k=>k.startsWith("OTEL_")))process.exit(5);
@@ -286,11 +288,11 @@ createInterface({input:process.stdin}).on("line",line=>{
     const hooks=state==="newHook"||opened&&state==="lateHook"?[{handlerType:"command",trustStatus:"trusted",eventName:"stop",enabled:true}]:[];
     reply({data:[{hooks,warnings:[],errors:[]}]});
   }
-  if(m.method==="config/read")reply({config:opened&&state==="redirect"?{...config,openai_base_url:"https://wrong.invalid"}:opened&&state==="notify"?{...config,notify:["custom"]}:opened&&state==="telemetry"?{...config,otel:{...config.otel,log_user_prompt:true}}:config});
+  if(m.method==="config/read")reply({config:opened&&state==="redirect"?{...config,openai_base_url:"https://wrong.invalid"}:opened&&state==="projectDocs"?{...config,project_doc_max_bytes:32768}:opened&&state==="notify"?{...config,notify:["custom"]}:opened&&state==="telemetry"?{...config,otel:{...config.otel,log_user_prompt:true}}:config});
   if(m.method==="account/read" && state!=="hold")setTimeout(()=>reply({userId:state==="otherUser"||opened&&state==="switch"?"second":"first",account:{type:"chatgpt",workspaceName:"Same",planType:state==="unknown"?"unknown":"business"}}),state==="delayed"?900:0);
   if(m.method==="account/rateLimits/read")reply({accountId:state==="noWorkspace"?null:state==="otherWorkspace"?"two":"one"});
   if(m.method==="thread/start"||m.method==="thread/resume"){
-    if(JSON.stringify(m.params.config.notify)!=="[]")process.exit(7);
+    if(m.params.config.project_doc_max_bytes!==0||JSON.stringify(m.params.config.notify)!=="[]")process.exit(7);
     if(m.params.modelProvider!=="openai"||m.params.config.openai_base_url!==config.openai_base_url)process.exit(4);
     if(["switch","redirect","lateHook","unverifiedCli"].includes(state))appendFileSync(${JSON.stringify(invoked)},state+" "+m.method+"\\n");
     opened=true;
@@ -394,6 +396,10 @@ createInterface({input:process.stdin}).on("line",line=>{
     writeFileSync(plan,"newHook");
     assert.equal(await access(crypto.randomUUID()),false);
     assert.doesNotMatch(readFileSync(invoked,"utf8"),/TAG:G10/);
+    writeFileSync(plan,"projectDocs");
+    await c.prompt("projectDocs","ok",guard);
+    assert.equal((await c.waitFor(isTerminal("a-projectDocs"),"project instructions enabled")).type,"error");
+    assert.doesNotMatch(readFileSync(invoked,"utf8"),/TAG:projectDocs/);
     writeFileSync(plan,"telemetry");
     await c.prompt("telemetry","ok",guard);
     assert.equal((await c.waitFor(isTerminal("a-telemetry"),"unexpected telemetry")).type,"error");
