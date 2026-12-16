@@ -2266,7 +2266,9 @@ function spawnInflight(rt, sess, prompt, assistantId, userMessageId = null, engi
   const engineDef = resolveEngine(engine || rt.engine || sess.engine || DEFAULT_ENGINE_ID);
   // Switched off or misconfigured by the operator: say so before anything
   // runs. Never fall back to another engine, that would bypass the decision.
-  const blocked = opts.scout && engineDef.id !== "codex" ? "Scout requires Codex Business." : enginePolicyBlock(engineDef);
+  const markedScout = kvGet("scout.v1:" + rt.sid) === "1";
+  const blocked = markedScout !== (opts.scout === true) ? "Scout session binding mismatch." :
+    opts.scout && engineDef.id !== "codex" ? "Scout requires Codex Business." : enginePolicyBlock(engineDef);
   if (blocked) {
     log("warn", "turn_blocked_by_policy", { sid: rt.sid, engine: engineDef.id });
     recordTurnEnd(rt, { assistantId, userMessageId, engine: engineDef.id, model, startedAt: Date.now(), content: "" }, "error", { error: blocked, kind: "policy" });
@@ -2583,7 +2585,9 @@ function scoutAccessFor(engine,sid,email) {
 function startChildTransport(engine, { cwd, args, hooks, sid = null, scout = null }) {
   const env = { ...process.env, ...(sid ? agentEnvFor(sid) : {}), FORCE_COLOR: "0" };
   if (scout) return guardedScoutStart(engine.bin, cwd, env, {
-    ...scout, hooks, sandbox: scout.readOnly ? "read-only" : AGENT_POLICY.codex.sandbox || "danger-full-access",
+    // Briefings and tasks may contain untrusted text. Task edits go via
+    // the paired app API, never through an unrestricted shell.
+    ...scout, hooks, sandbox: "read-only",
     bind: owner => kvGet("scout.owner.v1:" + sid) === owner,
   });
   return launchChild(engine.bin, cwd, env, args, hooks);
@@ -2745,7 +2749,7 @@ function runInflightTurn(engine, rt, sess, prompt, assistantId, userMessageId = 
   // jetzt auch ins Runtime-Objekt — sonst sucht der nächste Turn sie dort
   // vergeblich und fängt die Unterhaltung von vorn an.
   if (resumeId) rt[engine.conversation.rtField] = resumeId;
-  const journalContext = ENGINES_WITH_JOURNAL_CONTEXT.has(engine.id) ? agentContextFor(rt.sid) : null;
+  const journalContext = !opts.scout && ENGINES_WITH_JOURNAL_CONTEXT.has(engine.id) ? agentContextFor(rt.sid) : null;
   // Only resume the authenticated Codex thread. Reconstructing from the
   // local transcript would include messages rejected before turn/start.
   let finalPrompt = opts.scout ? prompt : engine.preparePrompt({ prompt, sid: rt.sid, email: sess?.user_email, userMessageId, resumeId });
@@ -2962,7 +2966,7 @@ function runInflightTurn(engine, rt, sess, prompt, assistantId, userMessageId = 
   } catch (e) {
     // Without the wrap-up the queue would sit here forever: no inflight is ever
     // created, so nothing later calls maybeFlushQueue.
-    inflight.errorMsg = engine.messages.spawnFailed(e.message);
+    inflight.errorMsg = opts.scout ? "Scout could not verify the local Business profile." : engine.messages.spawnFailed(e.message);
     recordTurnEnd(rt, inflight, "error", { error: inflight.errorMsg, kind: "spawn" });
     broadcast(rt, { type: "error", message: inflight.errorMsg, assistantMessageId: assistantId, turnStatus: "error" });
     rt.inflight = null;

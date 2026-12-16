@@ -1,8 +1,8 @@
 // One private app-server per turn. Account, effective configuration, thread
 // and message all use that process. No login changes, no credentials in argv.
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { statSync, readFileSync, lstatSync } from "node:fs";
+import { statSync, readFileSync, realpathSync, readlinkSync, lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -26,57 +26,77 @@ const overrides = {
 function trusted(config) {
   return Object.entries(provider).every(([k,v]) => config?.[k] === v) &&
     !config.model_providers?.openai && config.project_doc_max_bytes === 0 &&
+    !config.instructions && !config.developer_instructions && !config.model_instructions_file &&
+    !config.compact_prompt && !config.experimental_compact_prompt_file &&
     Array.isArray(config.notify) && config.notify.length === 0 &&
     config.analytics?.enabled === false &&
     Object.entries(telemetry).every(([k,v]) => config.otel?.[k] === v);
 }
 
-// Only explicitly pinned, already trusted local command hooks. Never change
-// Codex trust or disable its guards. Hosts without hooks need no policy file.
-// The owner-only JSON array binds each event and CLI currentHash to its
-// reviewed command, script and helper digests. A changed or missing entry blocks Scout.
-function hookPolicy(env) {
-  const home = env.CODEX_HOME || join(homedir(),".codex");
-  const file = join(home,"conduit-scout-hooks.json");
-  let stat;
-  try { stat = lstatSync(file); } catch (e) {
-    if (e.code === "ENOENT") return {home, pins:[]};
-    throw e;
+const digest = data => createHash("sha256").update(data).digest("hex");
+function exists(path) {
+  try { lstatSync(path); return true; } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+    return false;
   }
-  if (!stat.isFile() || !process.getuid || stat.uid !== process.getuid() || (stat.mode & 0o077)) throw Error("unsafe policy");
-  const pins = JSON.parse(readFileSync(file,"utf8"));
-  if (!Array.isArray(pins) || !pins.length) throw Error("invalid policy");
-  return {home, pins};
 }
 
-// Do not inject a workstation's private context into a paired chat. Only
-// explicitly identified context hooks may be suppressed. Never change CLI
-// trust or write its config. Other hooks must be pinned pre-tool safeguards.
-function contextFlags(policy) {
-  const keys = policy.pins.filter(p => p.excludeContext === true).map(p => {
-    if (!["sessionStart","userPromptSubmit"].includes(p.event) || !p.key) throw Error("invalid context hook");
-    return JSON.stringify(p.key) + "={enabled=false}";
-  });
-  return keys.length ? ["-c", "hooks.state={" + keys.join(",") + "}"] : [];
+// Scout never provisions trust, edits instructions or handles credentials.
+// A host with global instructions or user hooks needs a separate owner-only
+// CLI home. Its rules and safeguards are reviewed for ONE Business identity.
+// On macOS UF_IMMUTABLE protects the versioned directory and the actual
+// files, including dependencies, against in-place edits and replacement.
+function hookPolicy(env) {
+  const base = env.CODEX_HOME || join(homedir(),".codex");
+  const home = join(base,"conduit-scout-v1");
+  const docs = ["AGENTS.override.md","AGENTS.md"];
+  if (!exists(home)) {
+    const clean = () => ![...docs,"hooks.json","conduit-scout-hooks.json"].some(f=>exists(join(base,f)));
+    if (!clean()) throw Error("Scout profile required");
+    return { home:base, pins:[], valid:clean };
+  }
+  const policyFile = join(home,"policy.json");
+  const dir = lstatSync(home), info = lstatSync(policyFile);
+  if (process.platform !== "darwin" || !dir.isDirectory() || !info.isFile() ||
+      [dir,info].some(s=>s.uid !== process.getuid() || (s.mode & 0o077)) ||
+      realpathSync(home) !== home) throw Error("unsafe Scout profile");
+  const { owner, files, pins, sources } = JSON.parse(readFileSync(policyFile,"utf8"));
+  if (!/^[a-f0-9]{64}$/.test(owner) || !Array.isArray(pins) || !Array.isArray(sources) ||
+      !files["AGENTS.override.md"] || !files["hooks.json"] || !files["config.toml"]) throw Error("invalid Scout profile");
+  const guards = join(home,"guards-v1");
+  const frozen = [guards, ...Object.keys(files).map(name=>{
+    if (!/^(?:AGENTS\.override\.md|hooks\.json|config\.toml|guards-v1\/[\w.-]+\.py)$/.test(name)) throw Error("unexpected file");
+    return join(home,name);
+  })];
+  const valid = () => {
+    if (exists(join(home,"AGENTS.md")) || !lstatSync(guards).isDirectory() ||
+        realpathSync(home) !== home || readlinkSync(join(home,"auth.json")) !== join(base,"auth.json")) return false;
+    const flags = execFileSync("/usr/bin/stat",["-f","%f",...frozen],{encoding:"utf8",timeout:2000}).trim().split("\n");
+    return flags.length === frozen.length && flags.every(x=>(Number(x)&2)===2) &&
+      Object.entries(files).every(([name,sha])=>{
+        const file = join(home,name);
+        return lstatSync(file).isFile() && digest(readFileSync(file))===sha;
+      }) && sources.every(s=>digest(readFileSync(s.path))===s.sha256);
+  };
+  if (!valid()) throw Error("Scout profile changed");
+  env.CODEX_HOME = home;
+  return {home, owner, pins, valid, files};
 }
 
 function approvedHooks(result, policy) {
   const [entry] = result.data;
-  if (result.data.length !== 1 || entry.errors.length || entry.warnings.length ||
+  if (!policy.valid() || result.data.length !== 1 || entry.errors.length || entry.warnings.length ||
       !Array.isArray(entry.hooks) || entry.hooks.length !== policy.pins.length) return false;
   const remaining = policy.pins.slice();
   return entry.hooks.every(h => {
     if (h.source !== "user" || h.sourcePath !== join(policy.home,"hooks.json") ||
-        h.trustStatus !== "trusted" || h.handlerType !== "command" || !/^sha256:[0-9a-f]{64}$/.test(h.currentHash)) return false;
-    const i = remaining.findIndex(p => p.event === h.eventName && p.hash === h.currentHash);
+        h.trustStatus !== "trusted" || h.handlerType !== "command" || h.enabled !== true ||
+        h.eventName !== "preToolUse" || !/^sha256:[0-9a-f]{64}$/.test(h.currentHash)) return false;
+    const i = remaining.findIndex(p => p.hash === h.currentHash && p.commandSha256 === digest(h.command));
     if (i < 0) return false;
     const [pin] = remaining.splice(i,1);
-    if (pin.excludeContext === true) {
-      if (h.enabled !== false || pin.key !== h.key) return false;
-    } else if (h.enabled !== true || h.eventName !== "preToolUse") return false;
-    const digest = data => createHash("sha256").update(data).digest("hex");
-    return digest(h.command) === pin.commandSha256 && Array.isArray(pin.helpers) &&
-      [pin, ...pin.helpers].every(file => digest(readFileSync(file.script)) === file.sha256);
+    return !!policy.files["guards-v1/"+pin.script] &&
+      h.command === "/opt/homebrew/bin/python3 -I -S -B '" + join(policy.home,"guards-v1",pin.script) + "'";
   });
 }
 
@@ -112,7 +132,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
   for (const key of Object.keys(clean)) if (key.startsWith("OTEL_")) delete clean[key];
   const flags = Object.entries(overrides).flatMap(([k,v]) => ["-c", k+"="+JSON.stringify(v)]);
   const group = process.platform !== "win32";
-  const child = spawn(bin, ["app-server", ...flags, ...contextFlags(policy)], { cwd, detached:group, env:clean, stdio:["pipe","pipe","ignore"] });
+  const child = spawn(bin, ["app-server", ...flags], { cwd, detached:group, env:clean, stdio:["pipe","pipe","ignore"] });
   let done = false, buffer = "", step = 0, owner, user, stamp, threadId, turnId, usage;
   const fail = () => finish("blocked");
   const timer = setTimeout(fail, probe ? 12000 : 60000);
@@ -184,7 +204,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         break;
       case 5: {
         owner = identity(user,r.accountId);
-        if (!owner || stamp !== loginStamp(clean) || !bind(owner)) return fail();
+        if (!owner || (policy.owner && policy.owner !== owner) || !policy.valid() || stamp !== loginStamp(clean) || !bind(owner)) return fail();
         if (probe) return finish("ok");
         const params = {cwd,approvalPolicy:"never",sandbox,modelProvider:"openai",config:{...provider,project_doc_max_bytes:0,notify:[],otel:telemetry,analytics:{enabled:false}}};
         if (model && model !== "default") params.model = model;
@@ -210,7 +230,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         workspace();
         break;
       case 10:
-        if (identity(user,r.accountId) !== owner || loginStamp(clean) !== stamp || !bind(owner)) return fail();
+        if (!policy.valid() || identity(user,r.accountId) !== owner || loginStamp(clean) !== stamp || !bind(owner)) return fail();
         request("turn/start",{threadId,input:[{type:"text",text:prompt,text_elements:[]}]});
         break;
       case 11:
