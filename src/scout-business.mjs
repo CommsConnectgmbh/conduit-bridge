@@ -54,10 +54,10 @@ function exists(path) {
 // files, including dependencies, against in-place edits and replacement.
 function hookPolicy(env) {
   const base = env.CODEX_HOME || join(homedir(),".codex");
-  const home = join(base,"conduit-scout-v1");
+  const home = join(base,"conduit-scout-v2");
   const docs = ["AGENTS.override.md","AGENTS.md"];
   if (!exists(home)) {
-    const clean = () => ![...docs,"hooks.json","conduit-scout-hooks.json"].some(f=>exists(join(base,f)));
+    const clean = () => ![...docs,"conduit-scout-hooks.json"].some(f=>exists(join(base,f)));
     if (!clean()) throw Error("Scout profile required");
     return { home:base, pins:[], valid:clean };
   }
@@ -89,18 +89,27 @@ function hookPolicy(env) {
   return {home, owner, pins, valid, files};
 }
 
+// Even with shell and delegation flags off this CLI can still advertise
+// patch and collaboration. Require an already trusted, synchronous veto
+// on every tool before admitting any prompt. Never install or trust it here.
+const veto = "printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"SCOUT_DENY\"}}'";
 function approvedHooks(result, policy) {
   const [entry] = result.data;
   if (!policy.valid() || result.data.length !== 1 || entry.errors.length || entry.warnings.length ||
-      !Array.isArray(entry.hooks) || entry.hooks.length !== policy.pins.length) return false;
+      !Array.isArray(entry.hooks) || !entry.hooks.length ||
+      entry.hooks.length !== (policy.owner ? policy.pins.length : 1)) return false;
+  const first = entry.hooks[0];
+  if (first.command !== veto || first.matcher !== "*" || first.async !== false) return false;
   const remaining = policy.pins.slice();
   return entry.hooks.every(h => {
     if (h.source !== "user" || h.sourcePath !== join(policy.home,"hooks.json") ||
         h.trustStatus !== "trusted" || h.handlerType !== "command" || h.enabled !== true ||
         h.eventName !== "preToolUse" || !/^sha256:[0-9a-f]{64}$/.test(h.currentHash)) return false;
+    if (!policy.owner) return h === first;
     const i = remaining.findIndex(p => p.hash === h.currentHash && p.commandSha256 === digest(h.command));
     if (i < 0) return false;
     const [pin] = remaining.splice(i,1);
+    if (h === first) return pin.script === "deny";
     return !!policy.files["guards-v1/"+pin.script] &&
       h.command === "/opt/homebrew/bin/python3 -I -S -B '" + join(policy.home,"guards-v1",pin.script) + "'";
   });

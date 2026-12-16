@@ -1303,7 +1303,7 @@ async function handleApi(req, res, u, auth) {
       sessions: rows.map((r) => ({
         id: r.id,
         ...(kvGet("scout.v1:" + r.id) === "1" ? { scout:true } : {}),
-        title: r.title,
+        title: kvGet("scout.v1:" + r.id) === "1" ? "Conduit Scout" : r.title,
         updatedAt: r.updated_at,
         cwd: r.cwd || null,
         engine: r.engine || "claude",
@@ -1332,6 +1332,10 @@ async function handleApi(req, res, u, auth) {
     // JSON response for a sidebar that shows a couple of dozen rows.
     const limit = Math.min(100, Math.max(1, Number(u.searchParams.get("limit")) || 40));
     const r = searchHistory(email, q, { limit });
+    const allowed = await historyFilter([...r.sessions.map(x=>x.id), ...r.hits.map(x=>x.sessionId), ...r.steps.map(x=>x.sessionId)], email);
+    r.sessions = r.sessions.filter(x=>allowed(x.id));
+    r.hits = r.hits.filter(x=>allowed(x.sessionId));
+    r.steps = r.steps.filter(x=>allowed(x.sessionId));
     return json(res, 200, {
       ok: true,
       hits: r.hits,
@@ -1349,7 +1353,7 @@ async function handleApi(req, res, u, auth) {
   const stepM = path.match(/^\/api\/steps\/([A-Za-z0-9_-]+)$/);
   if (stepM && req.method === "GET") {
     const row = getAuditStep(stepM[1], email);
-    if (!row) return json(res, 404, { ok: false, error: "not found" });
+    if (!row || !(await historyFilter([row.session_id], email))(row.session_id)) return json(res, 404, { ok: false, error: "not found" });
     const stored = row.output ? Buffer.byteLength(row.output, "utf8") : 0;
     return json(res, 200, {
       ok: true,
@@ -1378,7 +1382,9 @@ async function handleApi(req, res, u, auth) {
     const sinceTs = Number(u.searchParams.get("since")) || 0;
     const limit = Math.min(500, Math.max(1, Number(u.searchParams.get("limit")) || 150));
     const isBlocked = journal.enabled ? (sid) => { try { return !!blockedOf(journal.lastCheckpoint(sid)); } catch { return false; } } : null;
-    const { tasks, limited } = listTasks(email, { sinceTs, limit, isBlocked });
+    const { tasks: allTasks, limited } = listTasks(email, { sinceTs, limit, isBlocked });
+    const allowed = await historyFilter(allTasks.map(t=>t.sessionId),email);
+    const tasks = allTasks.filter(t=>allowed(t.sessionId));
     const live = new Map();
     for (const t of tasks) {
       if (live.has(t.sessionId)) continue;
@@ -1421,7 +1427,9 @@ async function handleApi(req, res, u, auth) {
     // Clamp: `?limit=99999999` would otherwise pull the whole audit table into
     // memory and JSON on every request.
     const limit = Math.min(2000, Math.max(1, Number(u.searchParams.get("limit")) || 500));
-    const rows = listAudit(email, { sinceTs, limit });
+    const events = listAudit(email, { sinceTs, limit });
+    const allowed = await historyFilter(events.map(r=>r.session_id),email);
+    const rows = events.filter(r=>allowed(r.session_id));
     return json(res, 200, {
       ok: true,
       events: rows.map((r) => ({
@@ -1441,6 +1449,10 @@ async function handleApi(req, res, u, auth) {
     const sid = m[1];
     const isMessages = m[2] === "/messages";
     const isInflight = m[2] === "/inflight";
+    if ((isMessages || isInflight) && req.method === "GET" && kvGet("scout.v1:"+sid)==="1" &&
+        !(await historyFilter([sid],email))(sid)) {
+      return json(res,403,{ok:false,error:"Scout access unavailable"});
+    }
     if (isMessages && req.method === "GET") {
       const msgs = listMessages(sid, email);
       if (msgs === null) return json(res, 404, { ok: false, error: "not found" });
@@ -1724,6 +1736,20 @@ function maybeFlushQueue(rt) {
 function broadcast(rt, obj) {
   const data = JSON.stringify(obj);
   for (const sub of rt.subscribers || []) {
+    if (rt.scout && !sub.scoutVerified) {
+      // A second prompt can arrive while a verified answer is streaming.
+      // Hold its frames only until the recheck completes. On overflow
+      // reconnect for the normal authoritative replay.
+      const pending = sub.scoutPending;
+      if (pending && !pending.overflow) {
+        pending.bytes += Buffer.byteLength(data);
+        if (pending.bytes > 2_000_000 || pending.frames.length >= 4096) {
+          pending.overflow = true;
+          try { sub.terminate(); } catch {}
+        } else pending.frames.push(data);
+      }
+      continue;
+    }
     try { sub.send(data); } catch {}
   }
 }
@@ -2552,6 +2578,20 @@ function probeScoutOwner(engine) {
   }
   return scoutAccountProbe;
 }
+// Reading never reserves a new id. Batch the account check across a
+// single response. Recheck the stored binding after the asynchronous probe.
+async function historyFilter(ids,email) {
+  const marked = new Set(ids.filter(id=>kvGet("scout.v1:"+id)==="1"));
+  const engine = resolveEngine("codex");
+  const owner = marked.size && engine.id==="codex" && !enginePolicyBlock(engine) && engine.isAvailable()
+    ? await probeScoutOwner(engine) : null;
+  return id => {
+    const marker=kvGet("scout.v1:"+id);
+    if (!marked.has(id)) return marker === null;
+    return marker==="1" && !!owner && ownsScoutReservation(id,email) &&
+      kvGet("scout.owner.v1:"+id)===owner;
+  };
+}
 function reservationOwner(sid, email) {
   return createHash("sha256").update(JSON.stringify([sid, email])).digest("hex");
 }
@@ -3051,6 +3091,7 @@ function handleSocket(ws) {
 
   // Subscribe this WS to the session runtime so all broadcasts reach it.
   const rt = ensureRt(sid);
+  let stopGeneration = 0;
   rt.subscribers.add(ws);
   rt.lastUsed = Date.now();
   // A new subscriber means someone's back — cancel any pending orphan kill.
@@ -3098,6 +3139,30 @@ function handleSocket(ws) {
       }
     }
 
+    if ((msg.type === "attach" || msg.type === "prompt") && kvGet("scout.v1:"+sid)==="1") {
+      rt.scout = true;
+      const generation = stopGeneration;
+      if (!ws.scoutCheck) {
+        if (ws.scoutVerified) ws.scoutPending = { frames:[], bytes:0 };
+        ws.scoutVerified = false;
+        ws.scoutCheck = historyFilter([sid],email).then(allowed => {
+          const pending = ws.scoutPending;
+          if (!allowed(sid) || pending?.overflow || !rt.subscribers.has(ws)) return false;
+          ws.scoutVerified = true;
+          for (const data of pending?.frames || []) {
+            try { ws.send(data); } catch {}
+          }
+          return true;
+        }).catch(()=>false).finally(()=>{
+          ws.scoutPending = ws.scoutCheck = null;
+        });
+      }
+      if (!(await ws.scoutCheck) || !rt.subscribers.has(ws) || generation !== stopGeneration) {
+        send({type:"error",assistantMessageId:msg.assistantMessageId,message:"Scout access unavailable."});
+        return;
+      }
+    }
+
     if (msg.type === "attach") {
       // Mobile reconnect / silent resume: replay current in-flight state.
       // Frontend uses this to pick up a streaming answer after a network drop
@@ -3134,6 +3199,7 @@ function handleSocket(ws) {
     }
 
     if (msg.type === "stop") {
+      ++stopGeneration;
       killInflight(rt, "client_stop");
       return;
     }

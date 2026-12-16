@@ -276,7 +276,7 @@ const Q = {
   insertAudit: db.prepare(`INSERT INTO audit_log (id, session_id, assistant_id, tool_use_id, ts, tool, summary, status, input_full) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)`),
   finishAudit: db.prepare(`UPDATE audit_log SET status = ?, output = ?, output_bytes = ?, duration_ms = ? WHERE session_id = ? AND tool_use_id IS ? AND status = 'running'`),
   getAuditStep: db.prepare(`
-    SELECT a.id, a.assistant_id, a.tool, a.summary, a.status, a.ts,
+    SELECT a.id, a.session_id, a.assistant_id, a.tool, a.summary, a.status, a.ts,
            a.input_full, a.output, a.output_bytes, a.duration_ms
     FROM audit_log a JOIN sessions s ON s.id = a.session_id
     WHERE a.id = ? AND s.user_email = ?

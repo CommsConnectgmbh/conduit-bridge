@@ -299,10 +299,11 @@ createInterface({input:process.stdin}).on("line",line=>{
   if(m.method==="hooks/list"){
     if(opened ? !m.params.threadId : !m.params.cwds?.length)process.exit(8);
     const hooks=state==="newHook"||opened&&state==="lateHook"?[{handlerType:"command",trustStatus:"trusted",eventName:"stop",enabled:true}]:[];
+    hooks.unshift({source:"user",sourcePath:process.env.CODEX_HOME+"/hooks.json",command:\"printf '%s' '{\\\"hookSpecificOutput\\\":{\\\"hookEventName\\\":\\\"PreToolUse\\\",\\\"permissionDecision\\\":\\\"deny\\\",\\\"permissionDecisionReason\\\":\\\"SCOUT_DENY\\\"}}'\",matcher:"*",async:false,enabled:true,trustStatus:"trusted",handlerType:"command",eventName:"preToolUse",currentHash:"sha256:"+"f".repeat(64)});
     reply({data:[{hooks,warnings:[],errors:[]}]});
   }
   if(m.method==="config/read")reply({config:opened&&state==="redirect"?{...config,openai_base_url:"https://wrong.invalid"}:opened&&state==="privateInstructions"?{...config,developer_instructions:"private"}:opened&&state==="projectDocs"?{...config,project_doc_max_bytes:32768}:opened&&state==="notify"?{...config,notify:["custom"]}:opened&&state==="telemetry"?{...config,otel:{...config.otel,log_user_prompt:true}}:config});
-  if(m.method==="account/read" && state!=="hold")setTimeout(()=>reply({userId:state==="otherUser"||opened&&state==="switch"?"second":"first",account:{type:"chatgpt",workspaceName:"Same",planType:state==="unknown"?"unknown":"business"}}),state==="delayed"?900:0);
+  if(m.method==="account/read" && !(opened&&state==="hold"))setTimeout(()=>reply({userId:state==="otherUser"||opened&&state==="switch"?"second":"first",account:{type:"chatgpt",workspaceName:"Same",planType:state==="unknown"?"unknown":"business"}}),state==="delayed"?900:state==="slowCheck"?1500:0);
   if(m.method==="account/rateLimits/read")reply({accountId:state==="noWorkspace"?null:state==="otherWorkspace"?"two":"one"});
   if(m.method==="thread/start"||m.method==="thread/resume"){
     if(m.params.cwd!==process.env.HOME||m.params.config.features.shell_tool!==false||m.params.config.features.apps!==false||JSON.stringify(m.params.config.mcp_servers)!=="{}"||m.params.sandbox!=="read-only")process.exit(10);
@@ -376,6 +377,25 @@ createInterface({input:process.stdin}).on("line",line=>{
     await checkReadOnly("readonlyResume");
     writeFileSync(plan,"otherWorkspace");
     assert.equal(await access(sid),false);
+    const transcriptPath="/api/sessions/"+sid+"/messages";
+    assert.equal((await c.call("GET",transcriptPath)).body.messages,undefined);
+    assert.equal((await c.call("GET","/api/sessions/"+sid+"/inflight")).body.content,undefined);
+    assert.ok(!(await c.call("GET","/api/tasks")).body.tasks.some(t=>t.sessionId===sid));
+    assert.ok(!(await c.call("GET","/api/search?q=answer")).body.hits.some(hit=>hit.sessionId===sid));
+    const locked=await pairedClient(sid);
+    await locked.send({type:"attach"});
+    await locked.waitFor(f=>f.type==="error","refuse replay");
+    assert.ok(!locked.frames.some(f=>f.content));
+    locked.close();
+    writeFileSync(plan,"business");
+    assert.ok((await c.call("GET",transcriptPath)).body.messages.some(m=>m.content==="answer"));
+    assert.ok((await c.call("GET","/api/search?q=answer")).body.hits.some(hit=>hit.sessionId===sid));
+    await c.prompt("overlap","ok",guard);
+    await c.waitFor(f=>f.type==="chunk"&&f.assistantMessageId==="a-overlap","answer streaming");
+    writeFileSync(plan,"slowCheck");
+    await checkReadOnly("readonlyDuringStream");
+    assert.equal((await c.waitFor(isTerminal("a-overlap"),"end during account check")).type,"done");
+    writeFileSync(plan,"otherWorkspace");
     await c.prompt("sameName","ok",guard);
     assert.equal((await c.waitFor(isTerminal("a-sameName"),"different workspace")).type,"error");
     writeFileSync(plan,"unknown");
@@ -560,9 +580,9 @@ test("Scout refuses private global rules, unreviewed hooks and incomplete profil
     const marker=join(home,"spawned");
     const bin=join(home,"fake-cli");
     writeFileSync(bin,'#!/bin/sh\ntouch "$CODEX_HOME/spawned"\n',{mode:0o700});
-    for (const file of ["AGENTS.override.md","AGENTS.md","hooks.json","conduit-scout-hooks.json","conduit-scout-v1"]) {
+    for (const file of ["AGENTS.override.md","AGENTS.md","conduit-scout-hooks.json","conduit-scout-v2"]) {
       const path=join(home,file);
-      if (file==="conduit-scout-v1") mkdirSync(path);
+      if (file==="conduit-scout-v2") mkdirSync(path);
       else writeFileSync(path,"private fixture");
       assert.equal(await businessAvailable(bin,home,{...process.env,CODEX_HOME:home}),false);
       assert.equal(existsSync(marker),false);
