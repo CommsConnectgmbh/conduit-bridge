@@ -357,6 +357,12 @@ createInterface({input:process.stdin}).on("line",line=>{
       assert.equal(readFileSync(sentinel,"utf8"),"unchanged");
     };
     await checkReadOnly("readonlyFresh");
+    writeFileSync(plan,"slowCheck");
+    await c.prompt("cancelBeforeAccess","ok",guard);
+    await c.send({type:"stop"});
+    assert.equal((await c.waitFor(isTerminal("a-cancelBeforeAccess"),"early stop")).type,"error");
+    assert.equal(existsSync(invoked),false);
+    writeFileSync(plan,"business");
     for(const mode of ["otherUser","otherWorkspace","noWorkspace"]){
       writeFileSync(plan,mode);
       await c.prompt(mode,"ok",guard);
@@ -390,6 +396,7 @@ createInterface({input:process.stdin}).on("line",line=>{
     writeFileSync(plan,"business");
     assert.ok((await c.call("GET",transcriptPath)).body.messages.some(m=>m.content==="answer"));
     assert.ok((await c.call("GET","/api/search?q=answer")).body.hits.some(hit=>hit.sessionId===sid));
+    assert.ok((await c.call("GET","/api/tasks")).body.tasks.some(t=>t.sessionId===sid&&t.scout===true));
     await c.prompt("overlap","ok",guard);
     await c.waitFor(f=>f.type==="chunk"&&f.assistantMessageId==="a-overlap","answer streaming");
     writeFileSync(plan,"slowCheck");
@@ -467,6 +474,23 @@ createInterface({input:process.stdin}).on("line",line=>{
     const pid=Number(readFileSync(pidFile,"utf8"));
     assert.ok(pid>1 && alive(pid));
     try {
+      const path="/api/sessions/"+sid;
+      const outsider=await pairedClient(sid);
+      writeFileSync(plan,"otherWorkspace");
+      try {
+        await outsider.send({type:"stop"});
+        await outsider.waitFor(f=>f.type==="error"&&/access unavailable/.test(f.message),"stop denied");
+        for (const method of ["PATCH","DELETE"]) {
+          const denied=await outsider.call(method,path,method==="PATCH"?{title:"Forbidden"}:null);
+          assert.equal(denied.body.error,"Scout access unavailable");
+        }
+        assert.ok(alive(pid));
+      } finally {await outsider.close();}
+      writeFileSync(plan,"child");
+      assert.equal(await access(sid),true);
+      assert.equal((await c.call("GET",path+"/inflight")).body.running,true);
+      assert.ok((await c.call("GET",path+"/messages")).body.messages.some(m=>m.id==="a-G1"));
+      assert.equal((await c.call("PATCH",path,{title:"Allowed"})).body.titleUpdated,1);
       await c.send({type:"stop"});
       await c.waitFor(isTerminal("a-child"),"child stop");
       for(let i=0;i<80&&alive(pid);i++)await sleep(25);
@@ -552,6 +576,10 @@ createInterface({input:process.stdin}).on("line",line=>{
     const emptyId = crypto.randomUUID();
     assert.equal(await access(emptyId),true);
     assert.ok(!(await sessions()).some(row => row.id === emptyId));
+    writeFileSync(plan,"otherWorkspace");
+    assert.equal((await del(emptyId)).error,"Scout access unavailable");
+    writeFileSync(plan,"business");
+    assert.equal(await access(emptyId),true);
     assert.equal((await del(emptyId)).ok,true);
     const other = await pairedClient(emptyId);
     try {

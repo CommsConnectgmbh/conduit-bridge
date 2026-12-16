@@ -1413,6 +1413,7 @@ async function handleApi(req, res, u, auth) {
       }
     }
     for (const t of tasks) {
+      if (kvGet("scout.v1:"+t.sessionId)==="1") t.scout = true;
       const l = live.get(t.sessionId);
       if (!l) continue;
       if (l.runningTask === t.id) { t.status = "running"; t.activeTools = l.activeTools; t.lastOutputAt = l.lastOutputAt; }
@@ -1449,7 +1450,10 @@ async function handleApi(req, res, u, auth) {
     const sid = m[1];
     const isMessages = m[2] === "/messages";
     const isInflight = m[2] === "/inflight";
-    if ((isMessages || isInflight) && req.method === "GET" && kvGet("scout.v1:"+sid)==="1" &&
+    // Finish reading a PATCH before checking the binding, so a delayed
+    // request body cannot outlive the access decision.
+    const patch = !isMessages && req.method === "PATCH" ? await readJson(req) || {} : null;
+    if (kvGet("scout.v1:"+sid)==="1" &&
         !(await historyFilter([sid],email))(sid)) {
       return json(res,403,{ok:false,error:"Scout access unavailable"});
     }
@@ -1566,7 +1570,7 @@ async function handleApi(req, res, u, auth) {
       return json(res, 200, { ok: true, deleted: empty ? 1 : r.changes });
     }
     if (!isMessages && req.method === "PATCH") {
-      const body = await readJson(req) || {};
+      const body = patch;
       const out = { ok: true };
       if (typeof body.title === "string") {
         const title = body.title.trim().slice(0, 120);
@@ -3139,9 +3143,13 @@ function handleSocket(ws) {
       }
     }
 
-    if ((msg.type === "attach" || msg.type === "prompt") && kvGet("scout.v1:"+sid)==="1") {
+    if ((msg.type === "attach" || msg.type === "prompt" || msg.type === "stop") && kvGet("scout.v1:"+sid)==="1") {
       rt.scout = true;
-      const generation = stopGeneration;
+      const stopping = msg.type === "stop";
+      // A prompt and an immediate stop share a socket and pending check.
+      // Invalidate only the earlier frames of this socket before awaiting.
+      const generation = stopping ? ++stopGeneration : stopGeneration;
+      const stoppedTurn = stopping ? rt.inflight : null;
       if (!ws.scoutCheck) {
         if (ws.scoutVerified) ws.scoutPending = { frames:[], bytes:0 };
         ws.scoutVerified = false;
@@ -3157,7 +3165,8 @@ function handleSocket(ws) {
           ws.scoutPending = ws.scoutCheck = null;
         });
       }
-      if (!(await ws.scoutCheck) || !rt.subscribers.has(ws) || generation !== stopGeneration) {
+      if (!(await ws.scoutCheck) || !rt.subscribers.has(ws) || generation !== stopGeneration ||
+          (stopping && stoppedTurn !== rt.inflight)) {
         send({type:"error",assistantMessageId:msg.assistantMessageId,message:"Scout access unavailable."});
         return;
       }
@@ -3199,7 +3208,6 @@ function handleSocket(ws) {
     }
 
     if (msg.type === "stop") {
-      ++stopGeneration;
       killInflight(rt, "client_stop");
       return;
     }
