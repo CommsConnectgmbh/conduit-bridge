@@ -172,7 +172,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
       try { process.kill(-child.pid,"SIGKILL"); } catch { child.kill("SIGKILL"); }
     } else child.kill("SIGKILL");
     if (probe) return probe(state === "ok");
-    if (state === "blocked") return hooks.onFailure("Scout could not confirm the Codex Business session and destination.");
+    if (state === "blocked") return hooks.onFailure("Scout could not confirm the Codex Business session and destination.", true);
     if (state === "failed") return hooks.onFailure("Scout could not complete the Codex turn.");
     hooks.onClose(state === "ok" ? 0 : null, state === "stop" ? "SIGTERM" : null, "");
   }

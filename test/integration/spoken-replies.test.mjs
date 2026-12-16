@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import net from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import WebSocket from "ws";
 import { generateKeyPair } from "../../src/e2e-noise.mjs";
 import { connect, KIND, SUBPROTOCOL } from "../../src/e2e.mjs";
@@ -582,6 +583,29 @@ createInterface({input:process.stdin}).on("line",line=>{
       const before=await row();
       assert.equal(before.engine,"codex");
       assert.equal(before.scout,undefined);
+      // A second device is in a normal chat, but its sidebar and search
+      // already include this Scout. Only the first device probes the switch.
+      const auditId=crypto.randomUUID();
+      const db=new DatabaseSync(join(dir,"db","db.sqlite"));
+      try {
+        db.prepare("INSERT INTO audit_log (id,session_id,assistant_id,ts,tool,summary,status,input_full,output) VALUES (?,?,?,?,?,?,?,?,?)")
+          .run(auditId,sid,"a-G1",Date.now(),"fixture","Scout step","done","IN_TEST","OUT_TEST");
+      } finally {db.close();}
+      const audit=async visible=>{
+        const events=(await normal.call("GET","/api/audit")).body.events;
+        const row=events.find(e=>e.id===auditId);
+        const detail=(await normal.call("GET","/api/steps/"+auditId)).body;
+        if(!visible){
+          assert.equal(row,undefined);
+          assert.deepEqual(detail,{ok:false,error:"not found"});
+          return;
+        }
+        assert.equal(row.sessionId,sid);
+        assert.equal(row.summary,"Scout step");
+        assert.equal(detail.step.id,auditId);
+        assert.equal(detail.step.input,"IN_TEST");
+        assert.equal(detail.step.output,"OUT_TEST");
+      };
       writeFileSync(plan,"otherWorkspace");
       const foreign=await sessions();
       assert.ok(!foreign.some(r=>r.id===sid));
@@ -595,6 +619,17 @@ createInterface({input:process.stdin}).on("line",line=>{
       await normal.waitFor(f=>f.type==="chunk"&&f.text==="normal resume","normal continuation");
       assert.equal((await normal.waitFor(isTerminal("a-N2"),"normal finished")).type,"done");
       assert.equal(await access(normalId),false);
+      await audit(true);
+      assert.ok((await normal.call("GET","/api/sessions")).body.sessions.some(r=>r.id===sid));
+      assert.ok((await normal.call("GET","/api/search?q=answer")).body.hits.some(r=>r.sessionId===sid));
+      const offset=normal.frames.length;
+      writeFileSync(plan,"otherWorkspace");
+      assert.equal(await access(sid),false);
+      await normal.waitFor(f=>f.type==="scout_invalidated"&&normal.frames.indexOf(f)>=offset,"revoke HTTP results");
+      await audit(false);
+      assert.ok(!(await normal.call("GET","/api/search?q=answer")).body.hits.some(r=>r.sessionId===sid));
+      writeFileSync(plan,"business");
+      await audit(true);
       await normal.prompt("N3","ok",guard);
       assert.equal((await normal.waitFor(isTerminal("a-N3"),"cannot adopt history")).type,"error");
       const transcript=(await normal.call("GET","/api/sessions/"+normalId+"/messages")).body;

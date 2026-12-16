@@ -2590,7 +2590,20 @@ function revokeScout(rt) {
     ws.scoutPending = null;
   }
 }
+// Even an ordinary chat may show Scout rows, audit or search results
+// received over HTTP. Revoke those views once per owner transition.
+// Do not broadcast on every denied read: it could drive a refresh loop.
+let lastScoutOwner = null;
 function reconcileScoutSockets(owner) {
+  const changed = lastScoutOwner && lastScoutOwner !== owner;
+  lastScoutOwner = owner;
+  if (changed) {
+    for (const rt of runtime.values()) {
+      for (const ws of rt.subscribers) {
+        try { ws.send(JSON.stringify({type:"scout_invalidated"})); } catch {}
+      }
+    }
+  }
   for (const [sid,rt] of runtime) {
     if (rt.scout && (!owner || kvGet("scout.owner.v1:"+sid)!==owner)) revokeScout(rt);
   }
@@ -2664,10 +2677,10 @@ function startChildTransport(engine, { cwd, args, hooks, sid = null, scout = nul
     // Briefings and tasks may contain untrusted text. Task edits go via
     // the paired app API, never through an unrestricted shell.
     ...scout, sandbox: "read-only",
-    hooks: { ...hooks, onFailure(message) {
+    hooks: { ...hooks, onFailure(message, lostBinding) {
       // Only a generic terminal status goes out before revocation. A
       // private CLI may detect account loss without any HTTP probe.
-      try { hooks.onFailure(message); } finally { scoutBindingLost(); }
+      try { hooks.onFailure(message); } finally { if (lostBinding) scoutBindingLost(); }
     } },
     bind: owner => kvGet("scout.owner.v1:" + sid) === owner,
   });
