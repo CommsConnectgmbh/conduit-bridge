@@ -84,9 +84,9 @@ function openWs() {
       onMessage: (cb) => ws.on("message", (d) => cb(new Uint8Array(d))), onClose: (cb) => ws.on("close", cb) } };
 }
 
-async function client({ pair = null, sid = SID_A } = {}) {
+async function client({ pair = null, sid = SID_A, legacy = false } = {}) {
   const o = openWs(); await o.ready;
-  const { session } = await connect({ transport: o.transport, host: HOST, device, bridgeKey, hello: { v: 1, label: "t" }, ...(pair ? { pair } : {}) });
+  const { session } = await connect({ transport: o.transport, host: HOST, device, bridgeKey, hello: legacy ? {v:1,client:"web"} : { v: 1, label: "t", scoutLocks:1 }, ...(pair ? { pair } : {}) });
   const call = async (method, path, body) => {
     const ch = await session.open(KIND.RPC, { method, path, headers: body ? { "content-type": "application/json" } : {} });
     const parts = []; const done = new Promise((res) => { ch.on("data", (x) => parts.push(Uint8Array.from(x))); ch.on("end", res); });
@@ -630,6 +630,32 @@ createInterface({input:process.stdin}).on("line",line=>{
       assert.ok(!(await normal.call("GET","/api/search?q=answer")).body.hits.some(r=>r.sessionId===sid));
       writeFileSync(plan,"business");
       await audit(true);
+      const legacy=await client({sid,legacy:true});
+      try {
+        const get=async path=>(await legacy.call("GET",path)).body;
+        assert.equal((await get("/api/scout/access?sid="+sid)).business,false);
+        const oldList=(await get("/api/sessions")).sessions;
+        assert.ok(oldList.some(r=>r.id===normalId));
+        assert.ok(!oldList.some(r=>r.id===sid));
+        assert.ok((await get("/api/sessions/"+normalId+"/messages")).messages.some(m=>m.content==="normal resume"));
+        assert.ok(!(await get("/api/search?q=answer")).hits.some(r=>r.sessionId===sid));
+        assert.ok(!(await get("/api/tasks")).tasks.some(r=>r.sessionId===sid));
+        assert.ok(!(await get("/api/audit")).events.some(e=>e.id===auditId));
+        assert.equal((await get("/api/steps/"+auditId)).step,undefined);
+        for(const suffix of ["/messages","/inflight"])assert.equal((await get("/api/sessions/"+sid+suffix)).ok,false);
+        await legacy.send({type:"attach"});
+        await legacy.waitFor(f=>f.type==="error","no legacy replay");
+        assert.ok(!legacy.frames.some(f=>f.content||f.text));
+      } finally {await legacy.close();}
+      const reader=await pairedClient(normalId);
+      try {
+        assert.ok((await reader.call("GET","/api/search?q=answer")).body.hits.some(r=>r.sessionId===sid));
+        const start=reader.frames.length;
+        chmodSync(bin,0o600);
+        assert.equal((await normal.call("GET","/api/scout/access?sid="+sid)).body.business,false);
+        await reader.waitFor(f=>f.type==="scout_invalidated"&&reader.frames.indexOf(f)>=start,"Codex unavailable");
+        assert.ok(!(await reader.call("GET","/api/search?q=answer")).body.hits.some(r=>r.sessionId===sid));
+      } finally {chmodSync(bin,0o700);await reader.close();}
       await normal.prompt("N3","ok",guard);
       assert.equal((await normal.waitFor(isTerminal("a-N3"),"cannot adopt history")).type,"error");
       const transcript=(await normal.call("GET","/api/sessions/"+normalId+"/messages")).body;

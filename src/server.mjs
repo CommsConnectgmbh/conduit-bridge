@@ -1284,9 +1284,11 @@ async function handleApi(req, res, u, auth) {
   if (path === "/api/scout/access" && req.method === "GET") {
     const sid = u.searchParams.get("sid");
     const engine = getEngine("codex");
-    const business = isUuid(sid) && sessionOrigin(sid).origin !== "schedule" &&
-      !enginePolicyBlock(engine) && engine.isAvailable() && await scoutAccessFor(engine,sid,email);
-    if (!business && isUuid(sid) && ownsScoutReservation(sid,email)) revokeScout(runtime.get(sid));
+    const available = !enginePolicyBlock(engine) && engine.isAvailable();
+    if (!available) scoutBindingLost();
+    const business = available && auth.scoutLocks && isUuid(sid) && sessionOrigin(sid).origin !== "schedule" &&
+      await scoutAccessFor(engine,sid,email);
+    if (auth.scoutLocks && !business && isUuid(sid) && ownsScoutReservation(sid,email)) revokeScout(runtime.get(sid));
     return json(res, 200, { ok: true, business: business === true });
   }
   if (path === "/api/engines" && req.method === "GET") {
@@ -1299,7 +1301,7 @@ async function handleApi(req, res, u, auth) {
 
   if (path === "/api/sessions" && req.method === "GET") {
     const all = listSessions(email);
-    const allowed = await historyFilter(all.map(r=>r.id),email);
+    const allowed = await historyFilter(all.map(r=>r.id),auth);
     const rows = all.filter(r=>allowed(r.id));
     return json(res, 200, {
       ok: true,
@@ -1335,7 +1337,7 @@ async function handleApi(req, res, u, auth) {
     // JSON response for a sidebar that shows a couple of dozen rows.
     const limit = Math.min(100, Math.max(1, Number(u.searchParams.get("limit")) || 40));
     const r = searchHistory(email, q, { limit });
-    const allowed = await historyFilter([...r.sessions.map(x=>x.id), ...r.hits.map(x=>x.sessionId), ...r.steps.map(x=>x.sessionId)], email);
+    const allowed = await historyFilter([...r.sessions.map(x=>x.id), ...r.hits.map(x=>x.sessionId), ...r.steps.map(x=>x.sessionId)], auth);
     r.sessions = r.sessions.filter(x=>allowed(x.id));
     r.hits = r.hits.filter(x=>allowed(x.sessionId));
     r.steps = r.steps.filter(x=>allowed(x.sessionId));
@@ -1356,7 +1358,7 @@ async function handleApi(req, res, u, auth) {
   const stepM = path.match(/^\/api\/steps\/([A-Za-z0-9_-]+)$/);
   if (stepM && req.method === "GET") {
     const row = getAuditStep(stepM[1], email);
-    if (!row || !(await historyFilter([row.session_id], email))(row.session_id)) return json(res, 404, { ok: false, error: "not found" });
+    if (!row || !(await historyFilter([row.session_id], auth))(row.session_id)) return json(res, 404, { ok: false, error: "not found" });
     const stored = row.output ? Buffer.byteLength(row.output, "utf8") : 0;
     return json(res, 200, {
       ok: true,
@@ -1386,7 +1388,7 @@ async function handleApi(req, res, u, auth) {
     const limit = Math.min(500, Math.max(1, Number(u.searchParams.get("limit")) || 150));
     const isBlocked = journal.enabled ? (sid) => { try { return !!blockedOf(journal.lastCheckpoint(sid)); } catch { return false; } } : null;
     const { tasks: allTasks, limited } = listTasks(email, { sinceTs, limit, isBlocked });
-    const allowed = await historyFilter(allTasks.map(t=>t.sessionId),email);
+    const allowed = await historyFilter(allTasks.map(t=>t.sessionId),auth);
     const tasks = allTasks.filter(t=>allowed(t.sessionId));
     const live = new Map();
     for (const t of tasks) {
@@ -1432,7 +1434,7 @@ async function handleApi(req, res, u, auth) {
     // memory and JSON on every request.
     const limit = Math.min(2000, Math.max(1, Number(u.searchParams.get("limit")) || 500));
     const events = listAudit(email, { sinceTs, limit });
-    const allowed = await historyFilter(events.map(r=>r.session_id),email);
+    const allowed = await historyFilter(events.map(r=>r.session_id),auth);
     const rows = events.filter(r=>allowed(r.session_id));
     return json(res, 200, {
       ok: true,
@@ -1449,6 +1451,7 @@ async function handleApi(req, res, u, auth) {
   }
 
   const scoutDelete = req.method === "DELETE" && path.match(/^\/api\/scout\/sessions\/([0-9a-f-]+)$/i);
+  if (scoutDelete && !auth.scoutLocks) return json(res,403,{ok:false,error:"Scout access unavailable"});
   const m = scoutDelete || path.match(/^\/api\/sessions\/([0-9a-f-]+)(\/messages|\/inflight)?$/i);
   if (m) {
     const sid = m[1];
@@ -1458,7 +1461,7 @@ async function handleApi(req, res, u, auth) {
     // request body cannot outlive the access decision.
     const patch = !isMessages && req.method === "PATCH" ? await readJson(req) || {} : null;
     if (kvGet("scout.v1:"+sid)==="1" &&
-        !(await historyFilter([sid],email))(sid)) {
+        !(await historyFilter([sid],auth))(sid)) {
       return json(res,403,{ok:false,error:"Scout access unavailable"});
     }
     if (isMessages && req.method === "GET") {
@@ -2628,7 +2631,10 @@ function probeScoutOwner(engine) {
 }
 // Reading never reserves a new id. Batch the account check across a
 // single response. Recheck the stored binding after the asynchronous probe.
-async function historyFilter(ids,email) {
+async function historyFilter(ids,{email,scoutLocks}) {
+  // A pre-Scout tab on the same device cannot act on a revocation.
+  // Never send it protected data, even when the account is valid.
+  if (!scoutLocks) return id => kvGet("scout.v1:"+id) === null;
   const marked = new Set(ids.filter(id=>kvGet("scout.v1:"+id)==="1"));
   const engine = resolveEngine("codex");
   const owner = marked.size && engine.id==="codex" && !enginePolicyBlock(engine) && engine.isAvailable()
@@ -3195,6 +3201,10 @@ function handleSocket(ws) {
     }
 
     if ((msg.type === "attach" || msg.type === "prompt" || msg.type === "stop") && kvGet("scout.v1:"+sid)==="1") {
+      if (!ws.auth.scoutLocks) {
+        send({type:"error",assistantMessageId:msg.assistantMessageId,message:"Scout access unavailable."});
+        return;
+      }
       rt.scout = true;
       const stopping = msg.type === "stop";
       // A prompt and an immediate stop share a socket and pending check.
@@ -3205,7 +3215,7 @@ function handleSocket(ws) {
       if (!ws.scoutCheck) {
         if (ws.scoutVerified) ws.scoutPending = { frames:[], bytes:0 };
         ws.scoutVerified = false;
-        ws.scoutCheck = historyFilter([sid],email).then(allowed => {
+        ws.scoutCheck = historyFilter([sid],ws.auth).then(allowed => {
           const pending = ws.scoutPending;
           if (revision !== rt.scoutRevision || !allowed(sid) || pending?.overflow || !rt.subscribers.has(ws)) return false;
           ws.scoutVerified = true;
