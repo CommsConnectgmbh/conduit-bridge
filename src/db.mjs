@@ -555,6 +555,12 @@ export function kvGet(key) {
   return Q.kvGet.get(key)?.value ?? null;
 }
 
+// Ids of every live Scout marker, whatever their age. Retired or deleted
+// markers carry another value and do not count.
+export function liveScoutIds() {
+  return db.prepare("SELECT substr(key,10) AS id FROM bridge_kv WHERE key LIKE 'scout.v1:%' AND value = '1'").all().map(r => r.id);
+}
+
 export function kvSet(key, value) {
   Q.kvSet.run(key, String(value));
 }
@@ -755,7 +761,9 @@ function stepMatch(row, needle) {
  * work for a history far larger than a laptop's: past it the answer says so
  * (`truncated`) instead of quietly pretending the older chats hold nothing.
  */
-export function searchHistory(email, query, { limit = 40, maxScan = 20000 } = {}) {
+// `hidden(sessionId)` rows still use up the scan budget, so `truncated` cannot
+// depend on them, but they never match, so they never displace a visible hit.
+export function searchHistory(email, query, { limit = 40, maxScan = 20000, hidden = null } = {}) {
   const needle = String(query || "").trim().toLocaleLowerCase("de");
   const hits = [];
   const sessions = [];
@@ -763,6 +771,7 @@ export function searchHistory(email, query, { limit = 40, maxScan = 20000 } = {}
   if (needle.length < 2) return { hits, sessions, steps, scanned: 0, truncated: false };
 
   for (const r of SQ.scanSessions.all(email)) {
+    if (hidden?.(r.id)) continue;
     const title = String(r.title || "");
     const at = title.toLocaleLowerCase("de").indexOf(needle);
     if (at < 0) continue;
@@ -775,6 +784,7 @@ export function searchHistory(email, query, { limit = 40, maxScan = 20000 } = {}
   for (const r of SQ.scanMessages.iterate(email)) {
     if (scanned >= maxScan) { truncated = true; break; }
     scanned++;
+    if (hidden?.(r.session_id)) continue;
     const content = String(r.content || "");
     const lowered = content.toLocaleLowerCase("de");
     const at = lowered.indexOf(needle);
@@ -799,6 +809,7 @@ export function searchHistory(email, query, { limit = 40, maxScan = 20000 } = {}
   for (const r of SQ.scanSteps.iterate(email)) {
     if (stepScanned >= maxScan) { truncated = true; break; }
     stepScanned++;
+    if (hidden?.(r.session_id)) continue;
     const m = stepMatch(r, needle);
     if (!m) continue;
     const { snippet, marks } = buildSnippet(m.text, m.lowered, needle, m.at);

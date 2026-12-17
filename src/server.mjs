@@ -52,7 +52,7 @@ import { PLAYER_ID } from "./sonos.mjs";
 import { createPhase4 } from "./phase4.mjs";
 import { runIsolatedClaude } from "./isolated-claude.mjs";
 import { followUpPrompt } from "./automation-text.mjs";
-import { sessionOrigin, setTurnOrigin, setTurnEnd, kvGet, kvSet, reserveScoutSession } from "./db.mjs";
+import { sessionOrigin, setTurnOrigin, setTurnEnd, kvGet, kvSet, reserveScoutSession, liveScoutIds } from "./db.mjs";
 import { createClaudeLogin } from "./claude-login.mjs";
 import { createTodos } from "./todos.mjs";
 import { createConnections } from "./connections.mjs";
@@ -1286,10 +1286,18 @@ async function handleApi(req, res, u, auth) {
     const engine = getEngine("codex");
     const available = !enginePolicyBlock(engine) && engine.isAvailable();
     if (!available) scoutBindingLost();
-    const business = available && auth.scoutLocks && isUuid(sid) && sessionOrigin(sid).origin !== "schedule" &&
-      await scoutAccessFor(engine,sid,email);
+    let detail = { ok:false, reason:"engine" };
+    if (available && auth.scoutLocks) {
+      detail = !isUuid(sid) || sessionOrigin(sid).origin === "schedule"
+        ? { ok:false, reason:"chat" } : await scoutAccessDetail(engine,sid,email);
+    }
+    const business = detail.ok === true;
     if (auth.scoutLocks && !business && isUuid(sid) && ownsScoutReservation(sid,email)) revokeScout(runtime.get(sid));
-    return json(res, 200, { ok: true, business: business === true });
+    // The reason only explains a refusal. It never carries account data,
+    // paths, versions or error text, and it changes no decision.
+    const reason = auth.scoutLocks && !business
+      ? (process.platform === "win32" ? "platform" : detail.reason || "timeout") : null;
+    return json(res, 200, { ok: true, business, ...(reason ? { reason } : {}) });
   }
   if (path === "/api/engines" && req.method === "GET") {
     return json(res, 200, {
@@ -1301,10 +1309,11 @@ async function handleApi(req, res, u, auth) {
 
   if (path === "/api/sessions" && req.method === "GET") {
     const all = listSessions(email);
-    const allowed = await historyFilter(all.map(r=>r.id),auth);
+    const allowed = await historyFilter(all.map(r=>r.id),auth,scoutLater(u,auth));
     const rows = all.filter(r=>allowed(r.id));
     return json(res, 200, {
       ok: true,
+      ...(allowed.pending ? { scoutPending:true } : {}),
       sessions: rows.map((r) => ({
         id: r.id,
         ...(kvGet("scout.v1:" + r.id) === "1" ? { scout:true } : {}),
@@ -1336,13 +1345,20 @@ async function handleApi(req, res, u, auth) {
     // Clamp: `?limit=99999999` would otherwise walk the whole history into one
     // JSON response for a sidebar that shows a couple of dozen rows.
     const limit = Math.min(100, Math.max(1, Number(u.searchParams.get("limit")) || 40));
-    const r = searchHistory(email, q, { limit });
-    const allowed = await historyFilter([...r.sessions.map(x=>x.id), ...r.hits.map(x=>x.sessionId), ...r.steps.map(x=>x.sessionId)], auth);
+    // Hidden rows must not use up the limit, or a hidden hit would displace
+    // visible ones and show through their absence.
+    const later = scoutLater(u,auth);
+    let r = searchHistory(email, q, { limit, ...(later ? { hidden: id => kvGet("scout.v1:"+id) !== null } : {}) });
+    const idsOf = x => [...x.sessions.map(y=>y.id), ...x.hits.map(y=>y.sessionId), ...x.steps.map(y=>y.sessionId)];
+    const allowed = await historyFilter(idsOf(r), auth, later);
+    // No await between this decision and the response.
+    if (idsOf(r).some(id => !allowed(id))) r = searchHistory(email, q, { limit, hidden: id => !allowed(id) });
     r.sessions = r.sessions.filter(x=>allowed(x.id));
     r.hits = r.hits.filter(x=>allowed(x.sessionId));
     r.steps = r.steps.filter(x=>allowed(x.sessionId));
     return json(res, 200, {
       ok: true,
+      ...(allowed.pending ? { scoutPending:true } : {}),
       hits: r.hits,
       sessions: r.sessions,
       steps: r.steps,
@@ -1388,7 +1404,7 @@ async function handleApi(req, res, u, auth) {
     const limit = Math.min(500, Math.max(1, Number(u.searchParams.get("limit")) || 150));
     const isBlocked = journal.enabled ? (sid) => { try { return !!blockedOf(journal.lastCheckpoint(sid)); } catch { return false; } } : null;
     const { tasks: allTasks, limited } = listTasks(email, { sinceTs, limit, isBlocked });
-    const allowed = await historyFilter(allTasks.map(t=>t.sessionId),auth);
+    const allowed = await historyFilter(allTasks.map(t=>t.sessionId),auth,scoutLater(u,auth));
     const tasks = allTasks.filter(t=>allowed(t.sessionId));
     const live = new Map();
     for (const t of tasks) {
@@ -1425,7 +1441,7 @@ async function handleApi(req, res, u, auth) {
       const qi = l.queued.indexOf(t.id);
       if (qi >= 0) { t.status = "queued"; t.queuePosition = qi + 1; }
     }
-    return json(res, 200, { ok: true, tasks, limited, checkpoints, journal: { enabled: journal.enabled, ok: journal.status().ok } });
+    return json(res, 200, { ok: true, ...(allowed.pending ? { scoutPending:true } : {}), tasks, limited, checkpoints, journal: { enabled: journal.enabled, ok: journal.status().ok } });
   }
 
   if (path === "/api/audit" && req.method === "GET") {
@@ -1434,10 +1450,11 @@ async function handleApi(req, res, u, auth) {
     // memory and JSON on every request.
     const limit = Math.min(2000, Math.max(1, Number(u.searchParams.get("limit")) || 500));
     const events = listAudit(email, { sinceTs, limit });
-    const allowed = await historyFilter(events.map(r=>r.session_id),auth);
+    const allowed = await historyFilter(events.map(r=>r.session_id),auth,scoutLater(u,auth));
     const rows = events.filter(r=>allowed(r.session_id));
     return json(res, 200, {
       ok: true,
+      ...(allowed.pending ? { scoutPending:true } : {}),
       events: rows.map((r) => ({
         id: r.id,
         sessionId: r.session_id,
@@ -2612,29 +2629,49 @@ function reconcileScoutSockets(owner) {
   }
   return owner;
 }
+// The in-flight probe resolves to {owner,reason}. Every waiter shares that one
+// object, so a reason never outlives the probe that produced it.
 let scoutAccountProbe;
 let scoutAccessGeneration = 0;
 function scoutBindingLost() {
   scoutAccessGeneration++;
   reconcileScoutSockets(null);
 }
-function probeScoutOwner(engine) {
+function probeScoutDetail(engine) {
   if (!scoutAccountProbe) {
-    let identity;
+    let identity, why;
     const generation = scoutAccessGeneration;
     scoutAccountProbe = businessAvailable(engine.bin, sessionSpawnCwd(null), process.env, owner => {
       identity = owner;
       return true;
-    }).then(ok => ok && generation === scoutAccessGeneration ? identity : null).catch(() => null).then(reconcileScoutSockets).finally(() => { scoutAccountProbe = null; });
+    }, reason => { why = reason; }).then(ok => {
+      if (ok && generation !== scoutAccessGeneration) return { owner:null, reason:"account" };
+      return ok ? { owner:identity, reason:null } : { owner:null, reason:why || "timeout" };
+    }).catch(() => ({ owner:null, reason:"timeout" })).then(r => {
+      reconcileScoutSockets(r.owner);
+      return r;
+    }).finally(() => { scoutAccountProbe = null; });
   }
   return scoutAccountProbe;
 }
+function probeScoutOwner(engine) { return probeScoutDetail(engine).then(r => r.owner); }
+const scoutLater = (u,auth) => auth.scoutLocks && u.searchParams.get("scout") === "later";
 // Reading never reserves a new id. Batch the account check across a
 // single response. Recheck the stored binding after the asynchronous probe.
-async function historyFilter(ids,{email,scoutLocks}) {
+// With later, never wait for or start a probe: show only unmarked entries
+// and flag .pending when an owned Scout chat is hidden. No revocation,
+// socket reconciliation or binding loss may come from this path.
+async function historyFilter(ids,{email,scoutLocks},later = false) {
   // A pre-Scout tab on the same device cannot act on a revocation.
   // Never send it protected data, even when the account is valid.
   if (!scoutLocks) return id => kvGet("scout.v1:"+id) === null;
+  if (later) {
+    const plain = id => kvGet("scout.v1:"+id) === null;
+    // Independent of the request (query, since, limit, hits), so the flag
+    // cannot reveal what a hidden chat contains.
+    plain.pending = liveScoutIds().some(id => ownsScoutReservation(id,email));
+    return plain;
+  }
   const marked = new Set(ids.filter(id=>kvGet("scout.v1:"+id)==="1"));
   const engine = resolveEngine("codex");
   const owner = marked.size && engine.id==="codex" && !enginePolicyBlock(engine) && engine.isAvailable()
@@ -2657,6 +2694,9 @@ function ownsScoutReservation(sid, email) {
   return kvGet("scout.principal.v1:" + sid) === reservationOwner(sid, email);
 }
 function scoutAccessFor(engine,sid,email) {
+  return scoutAccessDetail(engine,sid,email).then(r => r.ok);
+}
+function scoutAccessDetail(engine,sid,email) {
   const marker = "scout.v1:" + sid;
   const key = "scout.owner.v1:" + sid;
   function eligible() {
@@ -2668,13 +2708,14 @@ function scoutAccessFor(engine,sid,email) {
     const rt = runtime.get(sid);
     return existing === null && !kvGet(key) && !rt?.inflight && !rt?.promptQueue?.length;
   }
-  if (!eligible()) return Promise.resolve(false);
-  return probeScoutOwner(engine).then(owner => {
+  if (!eligible()) return Promise.resolve({ ok:false, reason:"chat" });
+  return probeScoutDetail(engine).then(({owner,reason}) => {
     // Each pending ID may have been deleted, queued or claimed independently.
-    if (!owner || !eligible()) return false;
-    if (kvGet(marker) === "1") return kvGet(key) === owner;
-    return reserveScoutSession(sid, reservationOwner(sid, email), owner);
-  }).catch(() => false);
+    if (!owner) return { ok:false, reason };
+    if (!eligible()) return { ok:false, reason:"chat" };
+    if (kvGet(marker) === "1") return kvGet(key) === owner ? { ok:true } : { ok:false, reason:"account" };
+    return reserveScoutSession(sid, reservationOwner(sid, email), owner) ? { ok:true } : { ok:false, reason:"chat" };
+  }).catch(() => ({ ok:false, reason:"timeout" }));
 }
 
 function startChildTransport(engine, { cwd, args, hooks, sid = null, scout = null }) {

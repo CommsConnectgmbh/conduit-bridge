@@ -130,11 +130,20 @@ function loginStamp(env) {
   } catch (e) { if (e.code === "ENOENT") return "absent"; throw e; }
 }
 
-export function businessAvailable(bin,cwd,env,bind = () => true) {
+// Resolves to a boolean only. A refusal may additionally report one coarse
+// reason through onReason, called before the promise settles. The reason
+// explains the refusal, it never changes it.
+export function businessAvailable(bin,cwd,env,bind = () => true,onReason) {
   return new Promise(resolve => {
-    try { connect(bin,cwd,env,{ probe:resolve, bind }); } catch { resolve(false); }
+    const probe = (ok,reason) => {
+      if (!ok) try { onReason?.(reason || "timeout"); } catch {}
+      resolve(ok);
+    };
+    try { connect(bin,cwd,env,{ probe, bind }); } catch (e) { probe(false,e?.scoutReason); }
   });
 }
+
+const refuse = (reason,message) => Object.assign(Error(message),{ scoutReason:reason });
 
 export function guardedScoutStart(bin,cwd,env,options) {
   return connect(bin,cwd,env,options);
@@ -142,9 +151,13 @@ export function guardedScoutStart(bin,cwd,env,options) {
 
 function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
   // Only POSIX process groups support the required tree-wide stop.
-  if (process.platform === "win32") throw Error("Scout requires POSIX process groups");
+  if (process.platform === "win32") throw refuse("platform","Scout requires POSIX process groups");
   const clean = { ...env };
-  const policy = hookPolicy(clean);
+  let policy;
+  try { policy = hookPolicy(clean); } catch (e) { throw refuse("setup",e?.message); }
+  // A profile that cannot be re-read counts as changed: still a refusal.
+  const recheck = policy.valid;
+  policy.valid = () => { try { return recheck(); } catch { return false; } };
   for (const key of ["OPENAI_API_KEY","CODEX_API_KEY","OPENAI_BASE_URL","OPENAI_API_BASE","CODEX_BASE_URL","CHATGPT_BASE_URL"]) delete clean[key];
   for (const key of Object.keys(clean)) if (key.startsWith("OTEL_")) delete clean[key];
   const flags = Object.entries(overrides).flatMap(([k,v]) => ["-c", k+"="+JSON.stringify(v)]);
@@ -160,9 +173,11 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
   } catch (e) { cleanup(); throw e; }
   child.once("close", cleanup);
   let done = false, buffer = "", step = 0, owner, user, stamp, threadId, turnId, usage;
-  const fail = () => finish("blocked");
+  // Probe-only reason. Unknown failures, timeouts and start errors stay "timeout".
+  const failWith = reason => finish("blocked",reason);
+  const fail = () => failWith("timeout");
   const timer = setTimeout(fail, probe ? 12000 : 60000);
-  function finish(state) {
+  function finish(state,reason) {
     if (done) return;
     done = true;
     clearTimeout(timer);
@@ -171,7 +186,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
       // Only this turn's isolated process group, never another CLI session.
       try { process.kill(-child.pid,"SIGKILL"); } catch { child.kill("SIGKILL"); }
     } else child.kill("SIGKILL");
-    if (probe) return probe(state === "ok");
+    if (probe) return probe(state === "ok",reason);
     if (state === "blocked") return hooks.onFailure("Scout could not confirm the Codex Business session and destination.", true);
     if (state === "failed") return hooks.onFailure("Scout could not complete the Codex turn.");
     hooks.onClose(state === "ok" ? 0 : null, state === "stop" ? "SIGTERM" : null, "");
@@ -194,7 +209,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
     if (msg.method) {
       // No server-initiated permission, login or token refresh requests.
       if (msg.id != null) return fail();
-      if (msg.method === "account/updated" && user) return fail();
+      if (msg.method === "account/updated" && user) return failWith("account");
       const p = msg.params;
       if (msg.method === "hook/completed") hooks?.onHook?.(p.run.eventName,p.run.status);
       if (!turnId || p?.threadId !== threadId || (p.turnId && p.turnId !== turnId)) return;
@@ -216,35 +231,37 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
       case 1:
         // Opening a thread must not execute a session hook before we can
         // inspect its effective hooks. Only admit CLI builds tested for this.
-        if (r.userAgent?.split(" ")[0] !== "conduit_scout/0.177.4") return fail();
+        if (r.userAgent?.split(" ")[0] !== "conduit_scout/0.177.4") return failWith("cli");
         send({method:"initialized"});
         config();
         break;
       case 2:
-        if (!trusted(r.config)) return fail();
+        if (!trusted(r.config)) return failWith("setup");
         request("mcpServerStatus/list",{});
         break;
       case 3:
-        if (!noServers(r)) return fail();
+        if (!noServers(r)) return failWith("setup");
         skills();
         break;
       case 4:
-        if (!systemOnly(r)) return fail();
+        if (!systemOnly(r)) return failWith("setup");
         request("hooks/list",{cwds:[cwd]});
         break;
       case 5:
-        if (!approvedHooks(r,policy)) return fail();
+        if (!approvedHooks(r,policy)) return failWith("setup");
         stamp = loginStamp(clean);
         account();
         break;
       case 6:
-        if (r.account?.type !== "chatgpt" || !plans.has(r.account.planType)) return fail();
+        if (r.account?.type !== "chatgpt" || !plans.has(r.account.planType)) return failWith("account");
         user = r;
         workspace();
         break;
       case 7: {
         owner = identity(user,r.accountId);
-        if (!owner || (policy.owner && policy.owner !== owner) || !policy.valid() || stamp !== loginStamp(clean) || !bind(owner)) return fail();
+        if (!owner || (policy.owner && policy.owner !== owner)) return failWith("account");
+        if (!policy.valid()) return failWith("setup");
+        if (stamp !== loginStamp(clean) || !bind(owner)) return failWith("account");
         if (probe) return finish("ok");
         const params = {cwd,approvalPolicy:"never",sandbox,modelProvider:"openai",config:{...provider,mcp_servers:{},features:isolated,web_search:"disabled",project_doc_max_bytes:0,notify:[],otel:telemetry,analytics:{enabled:false}}};
         if (model && model !== "default") params.model = model;
