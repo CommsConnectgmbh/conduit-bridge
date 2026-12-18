@@ -188,7 +188,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
     } else child.kill("SIGKILL");
     if (probe) return probe(state === "ok",reason);
     if (state === "blocked") return hooks.onFailure("Scout could not confirm the Codex Business session and destination.", true);
-    if (state === "failed") return hooks.onFailure("Scout could not complete the Codex turn.");
+    if (state === "failed") return hooks.onFailure(reason === "limit" ? "Scout: Codex usage limit reached." : "Scout could not complete the Codex turn.");
     hooks.onClose(state === "ok" ? 0 : null, state === "stop" ? "SIGTERM" : null, "");
   }
   const send = msg => child.stdin.write(JSON.stringify(msg)+"\n");
@@ -221,7 +221,9 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         usage = p.tokenUsage.last;
       } else if (msg.method === "turn/completed" && p.turn?.id === turnId) {
         if (usage) event({type:"turn.completed",usage:{input_tokens:usage.inputTokens,output_tokens:usage.outputTokens,cached_input_tokens:usage.cachedInputTokens}});
-        finish(p.turn.status === "completed" ? "ok" : "failed");
+        // Only this one fixed code passes; the CLI's own error text stays out.
+        finish(p.turn.status === "completed" ? "ok" : "failed",
+          p.turn.error?.codexErrorInfo === "usageLimitExceeded" ? "limit" : undefined);
       }
       return;
     }

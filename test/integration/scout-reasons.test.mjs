@@ -15,7 +15,7 @@ import WebSocket from "ws";
 import { generateKeyPair } from "../../src/e2e-noise.mjs";
 import { connect, KIND, SUBPROTOCOL } from "../../src/e2e.mjs";
 import { encodeMessage, MessageReader } from "../../src/e2e-messages.mjs";
-import { businessAvailable } from "../../src/scout-business.mjs";
+import { businessAvailable, guardedScoutStart } from "../../src/scout-business.mjs";
 
 const POSIX = process.platform !== "win32";
 const HOST = "reasons.tunnel.example";
@@ -58,6 +58,12 @@ createInterface({input:process.stdin}).on("line",line=>{
   if(m.method==="account/rateLimits/read"){
     if(state==="mutateProfile")writeFileSync(home+"/AGENTS.md","late rules");
     reply({accountId:"one"});
+  }
+  if(m.method==="thread/start")reply({thread:{id:"thread"},modelProvider:"openai"});
+  if(m.method==="turn/start"){
+    reply({turn:{id:"turn"}});
+    const error=state==="limit"?{message:"Private text of the CLI",codexErrorInfo:"usageLimitExceeded"}:{message:"Private text of the CLI",codexErrorInfo:"other"};
+    out({method:"turn/completed",params:{threadId:"thread",turn:{id:"turn",status:"failed",error}}});
   }
 });
 `;
@@ -459,4 +465,16 @@ test("hidden Scout hits never use up the search limit, in messages and in steps"
     assert.deepEqual([r.hit,r.step,r.n],[normal,normal,[1,1]]);
     assert.equal("scoutPending" in r.body,false);
   } finally { await old.close(); await c.close(); await stopBridge(); }
+});
+
+test("a used-up allowance is named by one fixed sentence; the CLI's own error text never leaves", { skip:!POSIX, timeout:30_000 }, async () => {
+  const run = state => new Promise(resolve => {
+    setPlan(state);
+    const env = { PATH:process.env.PATH, HOME:join(dir,"home"), CODEX_HOME:join(dir,"limit-codex") };
+    mkdirSync(env.CODEX_HOME,{ recursive:true });
+    guardedScoutStart(bin,dir,env,{ prompt:"x", sandbox:"read-only", bind:() => true,
+      hooks:{ onLine() {}, onActivity() {}, onClose:() => resolve("closed"), onFailure:(message,lost) => resolve({ message, lost:!!lost }) } });
+  });
+  assert.deepEqual(await run("limit"),{ message:"Scout: Codex usage limit reached.", lost:false });
+  assert.deepEqual(await run("otherFailure"),{ message:"Scout could not complete the Codex turn.", lost:false });
 });
