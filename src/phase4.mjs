@@ -151,6 +151,37 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     return results.includes("sent") ? "sent" : "failed";
   }
 
+  /** One run of the owner's alerts.deliver command. */
+  async function deliverAlert(cfg, { kind, title, text, appHint }) {
+    try {
+      checkExecutable(cfg.alerts.deliver[0]);
+      const payload = { version: 1, kind: "alert", alert: String(kind).slice(0, 40), title: String(title).slice(0, 80), status: "alert", summary: String(text).slice(0, 2000), appHint };
+      const out = await runCommand({ argv: cfg.alerts.deliver, stdin: JSON.stringify(payload), timeoutMs: DELIVER_TIMEOUT_MS,
+        env: commandEnv(process.env, cfg.tz), cwd: join(dbDir, "automations-work"),
+        // Reachable for the emergency stop and shutdown, like every other command.
+        register: (h, on) => { if (on) alertRuns.add(h); else alertRuns.delete(h); } });
+      return out.code === 0 && !out.timedOut && !out.stopped ? "sent" : "failed";
+    } catch { return "failed"; }
+  }
+
+  /** Where a notice from Scout can go right now: a device with push, else the
+   *  owner's alert command, else nowhere. */
+  function scoutChannel() {
+    const cfg = config();
+    if (cfg?.push && vapid.keys && pushSubscriptionsForOwner(cfg.owner).length) return "push";
+    return cfg?.alerts?.deliver ? "message" : null;
+  }
+  /** A notice from Scout: by push, and only if no device took it by the alert
+   *  command, so it never arrives twice. Nothing during the emergency stop. */
+  async function scoutNotice({ title, text }) {
+    if (emergency?.active) return "off";
+    let r = "off";
+    try { r = await pushToOwner({ payload: { t: "scout", title, body: text } }); } catch { r = "failed"; }
+    const cfg = config();
+    if (r === "sent" || !cfg?.alerts?.deliver || emergency?.active) return r;
+    return deliverAlert(cfg, { kind: "scout", title, text, appHint: "Scout in Conduit öffnen" });
+  }
+
   /**
    * A bridge alert (sign-in trouble, a turn that never started) to the owner:
    * the alerts.deliver command (same JSON contract as a briefing, kind
@@ -165,19 +196,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     const res = [];
     if (cfg.alerts.deliver) {
       if (emergency?.active) res.push("held");
-      else {
-        let r = "failed";
-        try {
-          checkExecutable(cfg.alerts.deliver[0]);
-          const payload = { version: 1, kind: "alert", alert: String(kind).slice(0, 40), title: String(title).slice(0, 80), status: "alert", summary: String(text).slice(0, 2000), appHint: "Details in Conduit" };
-          const out = await runCommand({ argv: cfg.alerts.deliver, stdin: JSON.stringify(payload), timeoutMs: DELIVER_TIMEOUT_MS,
-            env: commandEnv(process.env, cfg.tz), cwd: join(dbDir, "automations-work"),
-            // Reachable for the emergency stop and shutdown, like every other command.
-            register: (h, on) => { if (on) alertRuns.add(h); else alertRuns.delete(h); } });
-          r = out.code === 0 && !out.timedOut && !out.stopped ? "sent" : "failed";
-        } catch { r = "failed"; }
-        res.push(r);
-      }
+      else res.push(await deliverAlert(cfg, { kind, title, text, appHint: "Details in Conduit" }));
     }
     if (cfg.alerts.push) {
       let r = "failed";
@@ -305,6 +324,9 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
       return automations.status();
     },
     alert,
+    scoutNotice,
+    scoutChannel,
+    owner: () => config()?.owner || null,
     isOwner,
     tz: () => config()?.tz || null,
     summarizingCount: () => summarizing,

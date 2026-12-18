@@ -259,7 +259,7 @@ const Q = {
       AND (?1 <> 'ok' OR turn_status IS NULL OR turn_status IN ('queued', 'running'))
   `),
   assistantFor: db.prepare(`SELECT id, content, turn_status, turn_error, model FROM messages WHERE session_id = ? AND reply_to = ? ORDER BY ts ASC LIMIT 1`),
-  getAssistantTurn: db.prepare(`SELECT id, session_id, reply_to, ts, model, turn_status, turn_error, length(content) AS chars FROM messages WHERE id = ? AND session_id = ? AND role = 'assistant'`),
+  getAssistantTurn: db.prepare(`SELECT id, session_id, reply_to, ts, model, turn_status, turn_error, end_kind, length(content) AS chars FROM messages WHERE id = ? AND session_id = ? AND role = 'assistant'`),
   listMessages: db.prepare(`SELECT id, role, content, ts, reply_to, model, turn_status, turn_error FROM messages WHERE session_id = ? ORDER BY ts ASC`),
   // Turns a previous process left open. Read first (for the journal), then
   // closed in one statement each.

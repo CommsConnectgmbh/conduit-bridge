@@ -52,15 +52,17 @@ import { PLAYER_ID } from "./sonos.mjs";
 import { createPhase4 } from "./phase4.mjs";
 import { runIsolatedClaude } from "./isolated-claude.mjs";
 import { followUpPrompt } from "./automation-text.mjs";
-import { sessionOrigin, setTurnOrigin, setTurnEnd, kvGet, kvSet, reserveScoutSession, liveScoutIds } from "./db.mjs";
+import { getAssistantTurn, sessionOrigin, setTurnOrigin, setTurnEnd, kvGet, kvSet, reserveScoutSession, liveScoutIds } from "./db.mjs";
 import { createClaudeLogin } from "./claude-login.mjs";
 import { createTodos } from "./todos.mjs";
+import { createScoutNotify } from "./scout-notify.mjs";
 import { createConnections } from "./connections.mjs";
 import { connectorEnv } from "./collectors.mjs";
 import { checkExecutable } from "./automations-config.mjs";
 
 // Automations, week view, Web Push; created just before listen (see below).
 let phase4 = null;
+let scoutNotify = null;
 // Claude sign-in watch and phone sign-in (claude-login.mjs); created with phase4.
 let claudeLogin = null;
 
@@ -1118,7 +1120,7 @@ async function handleApi(req, res, u, auth) {
       // emergencyStop: POST /api/emergency-stop|release; readOnly: prompt
       // frames take `readOnly: true`; spokenReplies: prompt frames take
       // `spoken: true` (short answer first, details after a "---" line).
-      features: { turnStatus: 1, emergencyStop: 1, readOnly: 1, spokenReplies: 1, ...(phase4 ? phase4.features() : {}), ...(todos ? { todos: 1 } : {}), ...(connections && isLoginOwner(email) ? { connections: 1 } : {}), ...(claudeLogin && isLoginOwner(email) ? { claudeLogin: 1 } : {}) },
+      features: { turnStatus: 1, emergencyStop: 1, readOnly: 1, spokenReplies: 1, ...(phase4 ? phase4.features() : {}), ...(todos ? { todos: 1 } : {}), ...(scoutNotify ? { scoutNotify: 1 } : {}), ...(connections && isLoginOwner(email) ? { connections: 1 } : {}), ...(claudeLogin && isLoginOwner(email) ? { claudeLogin: 1 } : {}) },
       emergencyStop: emergency.status(),
       claudeLogin: claudeLogin && isLoginOwner(email) ? publicLoginStatus() : null,
     });
@@ -1298,6 +1300,18 @@ async function handleApi(req, res, u, auth) {
     const reason = auth.scoutLocks && !business
       ? (process.platform === "win32" ? "platform" : detail.reason || "timeout") : null;
     return json(res, 200, { ok: true, business, ...(reason ? { reason } : {}) });
+  }
+  // Notices while the app is closed: the automations' owner switches them.
+  if (path === "/api/scout/notify" && scoutNotify && (req.method === "GET" || req.method === "POST")) {
+    if (!auth.scoutLocks || !phase4?.isOwner(auth)) return json(res, 200, { ok: true, available: false, enabled: false, channel: null });
+    if (req.method === "POST") {
+      const b = await readJson(req) || {};
+      if (typeof b.enabled !== "boolean") return json(res, 400, { ok: false, error: "enabled must be true or false" });
+      if (b.enabled && !phase4.scoutChannel()) return json(res, 409, { ok: false, error: "no_channel" });
+      scoutNotify.set(email, b.enabled);
+    }
+    const channel = phase4.scoutChannel();
+    return json(res, 200, { ok: true, available: true, enabled: scoutNotify.enabled(email), channel });
   }
   if (path === "/api/engines" && req.method === "GET") {
     return json(res, 200, {
@@ -4074,6 +4088,33 @@ try {
   log("error", "phase4_init_failed", { err: String(e?.message || e).slice(0, 200) });
 }
 
+/** Ordinary chats whose latest answer failed, or that say they are blocked. */
+function stuckChats(email) {
+  const isBlocked = journal.enabled ? (sid) => { try { return !!blockedOf(journal.lastCheckpoint(sid)); } catch { return false; } } : null;
+  const seen = new Set(), out = [];
+  for (const t of listTasks(email, { sinceTs: Date.now() - 2 * 86400_000, limit: 150, isBlocked }).tasks) {
+    if (seen.has(t.sessionId)) continue;
+    seen.add(t.sessionId);
+    // Scout chats stay out; briefing chats report their own failures.
+    if (kvGet("scout.v1:" + t.sessionId) !== null || sessionOrigin(t.sessionId).origin === "schedule") continue;
+    const rt = runtime.get(t.sessionId);
+    // Running again, or open on a device right now: no news.
+    if (rt?.inflight && !rt.inflight.done || rt?.promptQueue?.length || rt?.subscribers?.size) continue;
+    let blocked = false;
+    try { const cp = journal.enabled ? journal.lastCheckpoint(t.sessionId) : null; blocked = !!cp && cp.assistantId === t.id && !!blockedOf(cp); } catch {}
+    // Stopped on purpose is not stuck.
+    if (!blocked && ["stopped", "emergency"].includes(getAssistantTurn(t.sessionId, t.id)?.end_kind)) continue;
+    if (blocked || ["error", "interrupted", "not_started"].includes(t.status)) out.push({ id: t.id, at: t.startedAt });
+  }
+  return out;
+}
+if (phase4 && todos) {
+  scoutNotify = createScoutNotify({
+    kvGet, kvSet, log, todos: (email) => todos.list(email).todos, stuck: stuckChats,
+    send: (n) => phase4.scoutNotice(n), held: () => !!emergency?.active, tz: () => phase4.tz(),
+  });
+}
+
 // Signing the Mac's Claude account in again is the owner's business only, and
 // "owner" must be stated, never guessed: without an explicit PAIR_OWNER_EMAIL
 // (no fallback to the account of the latest chat, which any paired account
@@ -4103,6 +4144,7 @@ if (!PAIR_OWNER_EMAIL) {
 
 server.listen(PORT, HOST, () => {
   try { phase4?.start(); } catch (e) { log("error", "automations_start_failed", { err: String(e?.message || e).slice(0, 200) }); }
+  scoutNotify?.start(() => phase4?.owner());
   try { claudeLogin?.start(); } catch (e) { log("error", "claude_login_start_failed", { err: String(e?.message || e).slice(0, 200) }); }
   log("info", "bridge_listening", { host: HOST, port: PORT, version: BRIDGE_VERSION, claude: CLAUDE_BIN, cwd: CWD, warm: USE_WARM, db: process.env.DB_DIR || "~/Library/conduit-bridge" });
   try { closeTurnsLeftByPreviousProcess(); } catch (e) { log("error", "turn_sweep_failed", { err: String(e?.message || e).slice(0, 120) }); }
