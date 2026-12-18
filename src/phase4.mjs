@@ -56,7 +56,7 @@ export function resolveVapid({ envKey, dbDir }) {
   return { keys, reason: null };
 }
 
-export function createPhase4({ dbDir, db, emergency, journal = null, log, claudeBin, claudeModel, knownOwners, activeTurns, maxTurns, vapidEnvKey, todos = null, connections = null, ownerEmail = () => null }) {
+export function createPhase4({ dbDir, db, emergency, journal = null, log, claudeBin, claudeModel, knownOwners, activeTurns, maxTurns, vapidEnvKey, todos = null, connections = null, ownerEmail = () => null, send = sendPush }) {
   let summarizing = 0;
   const testPushes = new Set(); // AbortControllers of /api/push/test sends
   const alertRuns = new Set();  // runCommand handles of alert deliveries
@@ -130,7 +130,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     if (!vapid.keys) return "off";
     const cfg = config();
     try {
-      const { status } = await sendPush({ subscription: sub, payload, keys: vapid.keys, subject: cfg.push.contact, signal });
+      const { status } = await send({ subscription: sub, payload, keys: vapid.keys, subject: cfg.push.contact, signal });
       if (status >= 200 && status < 300) { recordPushResult(sub.endpoint, "sent"); return "sent"; }
       if (status === 404 || status === 410) { deletePushEndpoint(sub.endpoint); return "failed"; }
       if (status === 401 || status === 403) { recordPushResult(sub.endpoint, "vapid_rejected"); return "vapid_rejected"; }
