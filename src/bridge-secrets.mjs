@@ -3,8 +3,11 @@
 // in order, depth first, and some later imports already start processes while
 // loading (engines.mjs asks `agy models`), each inheriting process.env. Taking
 // the values out here, before any of that, is what makes "no agent run can
-// read it" true.
+// read it" true. The variables of a Claude Code session the bridge may have been
+// started from go at the same point, for the same reason (see session-env.mjs).
 
 import { takeVapidKeyFromEnv } from "./vapid-env.mjs";
+import { dropClaudeSessionEnv } from "./session-env.mjs";
 
 export const VAPID_ENV_KEY = takeVapidKeyFromEnv(process.env);
+dropClaudeSessionEnv(process.env);
