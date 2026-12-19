@@ -36,6 +36,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { isValidZone, parseTime, systemZone } from "./schedule-time.mjs";
+import { isLocalModelName } from "./isolated-local.mjs";
 
 export const AUTOMATIONS_FILE = "automations.json";
 export const MAX_AUTOMATIONS = 10;
@@ -49,7 +50,7 @@ const TOP_KEYS = new Set(["version", "owner", "tz", "push", "alerts", "automatio
 // same deliver contract as a briefing (JSON on stdin, kind "alert"), so the
 // owner's existing Telegram script can carry them.
 const ALERT_KEYS = new Set(["deliver", "push"]);
-const AUTO_KEYS = new Set(["id", "title", "schedule", "prompt", "collect", "deliver", "deliverFull", "push", "windowHours"]);
+const AUTO_KEYS = new Set(["id", "title", "schedule", "prompt", "collect", "deliver", "deliverFull", "push", "windowHours", "engine", "localModel"]);
 const SCHED_KEYS = new Set(["time", "days"]);
 const PUSH_KEYS = new Set(["contact"]);
 
@@ -69,7 +70,12 @@ function uid() {
 /** Owner-only file in a folder nobody else can write to. */
 function checkPrivateFile(path) {
   let st;
-  try { st = statSync(path); } catch { throw new ConfigError("not_configured", "no automations file"); }
+  try { st = statSync(path); } catch (e) {
+    // Only a file that is not there means "not set up". One that cannot be
+    // read is rejected: the app's own briefing must not take its place.
+    if (e?.code === "ENOENT") throw new ConfigError("not_configured", "no automations file");
+    throw new ConfigError("invalid_config", `automations file cannot be read (${e?.code || "unknown"})`);
+  }
   if (!st.isFile()) throw new ConfigError("invalid_config", "automations file is not a regular file");
   const me = uid();
   if (me !== null && st.uid !== me) throw new ConfigError("invalid_config", "automations file is not owned by the bridge user");
@@ -166,6 +172,12 @@ export function validateConfig(raw, { knownOwners = [] } = {}) {
     if (a.push === true && !push) throw new ConfigError("invalid_config", `${where}.push needs push.contact at the top level`);
     const windowHours = a.windowHours === undefined ? DEFAULT_WINDOW_HOURS : a.windowHours;
     if (!Number.isInteger(windowHours) || windowHours < 1 || windowHours > 12) throw new ConfigError("invalid_config", `${where}.windowHours must be 1 to 12`);
+    // Who writes the briefing: Claude, or a model on this machine ("local"),
+    // so that the collected text never leaves it (isolated-local.mjs).
+    const engine = a.engine === undefined ? "claude" : a.engine;
+    if (engine !== "claude" && engine !== "local") throw new ConfigError("invalid_config", `${where}.engine must be "claude" or "local"`);
+    if (engine === "local" && !isLocalModelName(a.localModel)) throw new ConfigError("invalid_config", `${where}.localModel must name a model installed on this machine`);
+    if (engine !== "local" && a.localModel !== undefined) throw new ConfigError("invalid_config", `${where}.localModel needs "engine": "local"`);
     return {
       id: a.id,
       title: plainText(a.title, `${where}.title`, 80),
@@ -176,6 +188,8 @@ export function validateConfig(raw, { knownOwners = [] } = {}) {
       deliverFull: a.deliverFull === true,
       push: a.push === true,
       windowMs: windowHours * 3600000,
+      engine,
+      localModel: engine === "local" ? a.localModel : null,
     };
   });
   return { owner, tz, push, alerts, automations };

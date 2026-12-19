@@ -4,7 +4,8 @@
 // A run has three stages, and only the middle one involves a model:
 //   collecting   the owner's collect command fetches data (no model).
 //   summarizing  Claude in the scheduled profile: no tools, no MCP, no hooks,
-//                no settings (isolated-claude.mjs). Other people's text can
+//                no settings (isolated-claude.mjs), or the local model if the
+//                automation says so (isolated-local.mjs). Other people's text can
 //                at worst distort the summary; there is nothing it could do.
 //   delivering   the owner's deliver command (e.g. Telegram) and Web Push.
 //
@@ -254,7 +255,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
     if (!connOwner || String(cfgOf()?.owner || "").toLowerCase() !== connOwner) return own;
     if (stopped()) return { ok: false, errorClass: "emergency" };
     let extra = [];
-    try { extra = await deps.extraSources({ register }); } catch (e) { log("error", "connections_collect_failed", { err: String(e?.message || e).slice(0, 120) }); }
+    try { extra = await deps.extraSources({ register, localOnly: a.engine === "local" }); } catch (e) { log("error", "connections_collect_failed", { err: String(e?.message || e).slice(0, 120) }); }
     if (stopped()) return { ok: false, errorClass: "emergency" };
     const ids = new Set(own.sources.map((s) => s.id));
     const sources = [...own.sources, ...extra.filter((s) => !ids.has(s.id))].slice(0, MAX_SOURCES);

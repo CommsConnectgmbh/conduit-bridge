@@ -568,3 +568,16 @@ test("the claude.ai connectors are switched off only by CONDUIT_CONNECTORS=0", a
   const on = store({ connectorsEnabled: true });
   assert.ok((await on.c.status()).kinds.some((k) => k.kind === "gmail"));
 });
+
+test("a local briefing never starts Claude for the claude.ai connectors and says they were not read", async () => {
+  // "claude" would be spawned by connectorSource; a path that cannot exist would show up as a stored error.
+  const { c, db, logs } = store({ claudeBin: "/nonexistent/claude" });
+  for (const kind of ["gmail", "outlook_mail", "outlook_calendar"]) await c.add({ kind });
+  const off = (await c.add({ kind: "gmail", title: "Off" })).connection;
+  c.update(off.id, { enabled: false });
+  const src = await c.extraSources({ localOnly: true });
+  assert.deepEqual(src.map((s) => [s.title, s.status, s.text, s.count, "tasks" in s]).sort(),
+    ["Gmail", "Outlook calendar", "Outlook mail"].map((t) => [t, "error", "", null, false]));
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM connections WHERE last_at IS NOT NULL").get().n, 0, "no read happened");
+  assert.ok(!logs.some((l) => l[1] === "connection_collected"));
+});

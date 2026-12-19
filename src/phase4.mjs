@@ -12,14 +12,16 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  appendAssistant, createScheduleSession, listMessages, insertAssistantPlaceholder, insertUserMessage, kvGet, kvSet, setMessageStatus,
+  appendAssistant, createScheduleSession, listMessages, insertAssistantPlaceholder, insertUserMessage, kvGet, kvSet, lastLocalModel, setMessageStatus,
   setTurnEnd, setTurnOrigin, savePushSubscription, deletePushSubscription, deletePushEndpoint, pushSubscriptionsForDevice,
   pushSubscriptionsForOwner, recordPushResult, turnsBetween, turnMetaSince,
 } from "./db.mjs";
 import { createAutomations } from "./automations.mjs";
 import { runIsolatedClaude } from "./isolated-claude.mjs";
+import { runIsolatedLocal } from "./isolated-local.mjs";
 import { b64u, generateVapidPrivateKey, sendPush, validateSubscription, vapidKeys } from "./webpush.mjs";
 import { addDays, dayBounds, localDate, systemZone } from "./schedule-time.mjs";
+import { followUpEngine } from "./schedule-engine.mjs";
 import { FAILURE_SUMMARY } from "./automation-text.mjs";
 import { splitTodos } from "./todos.mjs";
 import { DELIVER_TIMEOUT_MS, commandEnv, runCommand } from "./automation-commands.mjs";
@@ -56,7 +58,7 @@ export function resolveVapid({ envKey, dbDir }) {
   return { keys, reason: null };
 }
 
-export function createPhase4({ dbDir, db, emergency, journal = null, log, claudeBin, claudeModel, knownOwners, activeTurns, maxTurns, vapidEnvKey, todos = null, connections = null, ownerEmail = () => null, send = sendPush }) {
+export function createPhase4({ dbDir, db, emergency, journal = null, log, claudeBin, claudeModel, knownOwners, activeTurns, maxTurns, vapidEnvKey, todos = null, connections = null, ownerEmail = () => null, send = sendPush, runLocal = runIsolatedLocal }) {
   let summarizing = 0;
   const testPushes = new Set(); // AbortControllers of /api/push/test sends
   const alertRuns = new Set();  // runCommand handles of alert deliveries
@@ -92,23 +94,52 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
   // still the config that run started with (automations.mjs _config).
   function config() { return automations._config(); }
 
+  const localKey = (id) => "automation.local:" + id;
+  /** Remember which automations are set to the local model, so that a broken
+   *  file or a removed entry does not open their chats to Claude. Only the
+   *  file can undo it, by naming the automation with Claude again. */
+  function noteEngines() {
+    const st = automations.status();
+    if (!st.enabled || st.source !== "file") return;
+    for (const a of config().automations) {
+      if (a.engine === "local") kvSet(localKey(a.id), a.localModel);
+      else if (kvGet(localKey(a.id))) kvSet(localKey(a.id), "");
+    }
+  }
+  /** Engine for a question in a chat of this automation (schedule-engine.mjs). */
+  function followUp(sid, automationId) {
+    const st = automations.status();
+    return followUpEngine({
+      localUsed: lastLocalModel(sid),
+      automation: st.source === "file" ? config()?.automations.find((a) => a.id === automationId) || null : null,
+      remembered: kvGet(localKey(automationId)) || null,
+      rejected: !st.enabled && st.reason !== "not_configured",
+    });
+  }
+
   /** One scheduled run: its own chat (origin schedule), the model without tools. */
   async function summarize({ run, automation, prompt, cwd, register, deadlineMs }) {
     const cfg = config();
+    // Never a fallback from local to Claude: the owner chose "local" so that
+    // this text stays on the machine.
+    const local = automation.engine === "local";
+    const engine = local ? "local" : "claude";
+    const model = local ? automation.localModel : claudeModel || null;
     const sid = randomUUID();
     const userId = randomUUID();
     const assistantId = randomUUID();
     const date = run.slotDate || localDate(Date.now(), cfg.tz);
     createScheduleSession(sid, cfg.owner, `${automation.title} · ${date}`, automation.id);
     insertUserMessage(sid, userId, `${automation.title} (${run.kind === "manual" ? "started by hand" : "scheduled"}, ${date})`);
-    insertAssistantPlaceholder(sid, assistantId, userId, claudeModel || null, "running", "claude");
+    insertAssistantPlaceholder(sid, assistantId, userId, model, "running", engine);
     setTurnOrigin(sid, assistantId, "schedule", "scheduled");
     const startedAt = Date.now();
-    journal?.enabled && journal.turnAccepted(sid, { state: "running", assistantId, userMessageId: userId, engine: "claude", model: claudeModel || null, ts: startedAt });
+    journal?.enabled && journal.turnAccepted(sid, { state: "running", assistantId, userMessageId: userId, engine, model, ts: startedAt });
     summarizing++;
     let r;
     try {
-      r = await runIsolatedClaude({ bin: claudeBin, input: prompt, cwd, model: claudeModel, register, ...(deadlineMs ? { deadlineMs } : {}) });
+      const common = { input: prompt, register, ...(deadlineMs ? { deadlineMs } : {}) };
+      r = local ? await runLocal({ ...common, model }) : await runIsolatedClaude({ ...common, bin: claudeBin, cwd, model: claudeModel });
     } finally { summarizing--; }
     // The to-do block goes to the list, not into the chat (3.8.0).
     const split = splitTodos(r.text || "");
@@ -118,9 +149,10 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     setMessageStatus(sid, assistantId, ok ? "ok" : "error", ok ? null : (FAILURE_SUMMARY[r.errorClass] || FAILURE_SUMMARY.summarize_failed));
     setTurnEnd(sid, assistantId, ok ? null : "agent_error", 0);
     if (r.errorClass === "profile_mismatch") log("error", "scheduled_profile_mismatch", { automation: automation.id, problems: r.problems });
+    if (local && !ok && r.errorClass !== "stopped") log("warn", "local_briefing_failed", { automation: automation.id, cls: r.errorClass, problems: r.problems });
     journal?.enabled && journal.turnFinished(sid, {
-      state: ok ? "ok" : "error", kind: ok ? null : "agent_error", assistantId, userMessageId: userId, engine: "claude",
-      model: claudeModel || null, startedAt, chars: (r.text || "").length, steps: [], ts: Date.now(), origin: "schedule", profile: "scheduled",
+      state: ok ? "ok" : "error", kind: ok ? null : "agent_error", assistantId, userMessageId: userId, engine,
+      model, startedAt, chars: (r.text || "").length, steps: [], ts: Date.now(), origin: "schedule", profile: "scheduled",
     });
     // A cut answer may have lost part of the list: then keep the previous suggestions.
     return { ok, errorClass: r.errorClass, sessionId: sid, messageId: assistantId, text, todos: ok && !r.truncated && split.found ? split.todos : null, usage: r.usage, durationMs: r.durationMs };
@@ -315,11 +347,13 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     week,
     start() {
       automations.start();
+      noteEngines();
       ensureVapid();
     },
     /** After the app changed the briefing or the connections. */
     reload() {
       automations.reload();
+      noteEngines();
       ensureVapid();
       return automations.status();
     },
@@ -328,6 +362,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     scoutChannel,
     owner: () => config()?.owner || null,
     isOwner,
+    followUp,
     tz: () => config()?.tz || null,
     summarizingCount: () => summarizing,
     /** Emergency stop: every automation stage and every test push. */

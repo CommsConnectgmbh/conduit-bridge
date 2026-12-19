@@ -154,6 +154,18 @@ Rules for the file:
 - `collect` and `deliver` are argv arrays, never shell strings. Each program is an absolute path, owned by the bridge's user or root, and not writable by group or others. The bridge checks this again before every run.
 - `owner` must be the bridge's account (`PAIR_OWNER_EMAIL`).
 
+**Written on this machine instead of by Claude.** An automation can name a model of a local [Ollama](https://ollama.com) service:
+
+```json
+{ "id": "briefing", "title": "Morning briefing", "engine": "local", "localModel": "gemma4:12b", "schedule": { "time": "07:00", "days": [1, 2, 3, 4, 5] }, "prompt": "…", "collect": ["/Users/me/.local/bin/briefing-collect"] }
+```
+
+- The collected text goes only to `http://127.0.0.1:11434`. `OLLAMA_HOST` is ignored here, and before anything is sent the service must describe the model as one that is stored on this machine; Ollama's cloud models are refused.
+- Nothing falls back to Claude. If the service is down, the run is retried like any other failure and then reported as failed (`local_unavailable`). Input that does not fit into the model's context fails the run instead of being cut.
+- The claude.ai connectors (Gmail, Outlook mail, Outlook calendar under "Connections") are read by a Claude process. A local briefing does not read them and lists them as unavailable. Fetch such sources in your `collect` command, or switch the connection off. The "Check" button of such a connection still reads it through Claude.
+- Questions in a chat written by the local model are answered by the local model, also after the automation is set back to Claude. While an automation is set to `local`, this also holds for its older chats, and it stays so if the automation is removed from the file. If the file cannot be used, questions in other briefing chats are refused until it is fixed. A chat too long for the local model is refused, not shortened.
+- A bridge that does not know these two fields refuses the whole file, so update the bridge first.
+
 Your `deliver` command must send plain text without link previews. The briefing contains other people's text, and a preview would fetch a link from it.
 
 Each automation runs at most once per local date (the IANA `tz`; a time that does not exist on a DST day runs at the first valid minute). It is retried up to 3 times, 10 minutes apart, inside its window (`windowHours`, default 6). It is marked late after 2 hours, with one notice. The emergency stop kills every stage and nothing is delivered. After a restart, a run that was delivering is marked `unknown` instead of being sent again. The bridge does not wake a sleeping Mac. If you need that, use `pmset repeat wakeorpoweron`. The app shows late runs.

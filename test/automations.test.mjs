@@ -595,3 +595,27 @@ ptest("review 10: a written briefing past its window stays done during an emerge
   assert.equal(r.noticeDue, false);
   assert.equal(s.delivered().length, 0, "no false failure notice");
 });
+
+ptest("config: engine local needs a local model name; the default stays Claude", () => {
+  const dir = sandbox();
+  const p = join(dir, "automations.json");
+  const load = (extra) => {
+    writeFileSync(p, JSON.stringify({ version: 1, owner: OWNER, tz: TZ, automations: [{ id: "a", title: "A", schedule: { time: "07:00", days: [1] }, prompt: "x", ...extra }] }), { mode: 0o600 });
+    return loadAutomationsConfig(p, { knownOwners: [OWNER] });
+  };
+  const pick = (r) => [r.config.automations[0].engine, r.config.automations[0].localModel];
+  assert.deepEqual(pick(load({})), ["claude", null]);
+  assert.deepEqual(pick(load({ engine: "claude" })), ["claude", null]);
+  assert.deepEqual(pick(load({ engine: "local", localModel: "gemma4:12b" })), ["local", "gemma4:12b"]);
+  for (const bad of [{ engine: "local" }, { engine: "local", localModel: "" }, { engine: "local", localModel: "qwen3:480b-cloud" },
+    { engine: "local", localModel: "a b" }, { engine: "local", localModel: 5 }, { engine: "codex" }, { engine: null }, { localModel: "gemma4:12b" }]) {
+    assert.equal(load(bad).reason, "invalid_config", JSON.stringify(bad));
+  }
+});
+
+ptest("config: a file that cannot be reached is rejected, not taken for missing", () => {
+  const dir = sandbox();
+  writeFileSync(join(dir, "plain"), "x");
+  assert.equal(loadAutomationsConfig(join(dir, "plain", "automations.json"), { knownOwners: [OWNER] }).reason, "invalid_config");
+  assert.equal(loadAutomationsConfig(join(dir, "automations.json"), { knownOwners: [OWNER] }).reason, "not_configured");
+});

@@ -151,12 +151,15 @@ export function createConnections({ db, log = () => {}, now = Date.now, deps }) 
         // Push services need a contact; this one carries no personal address.
         push: { contact: "https://tryconduit.de" }, alerts: null,
         automations: [{ id: "briefing", title: "Morning briefing", schedule: { time: b.time, days: b.days }, prompt: b.prompt,
-          collect: null, deliver: null, deliverFull: false, push: true, windowMs: DEFAULT_WINDOW_HOURS * 3600000 }],
+          collect: null, deliver: null, deliverFull: false, push: true, windowMs: DEFAULT_WINDOW_HOURS * 3600000, engine: "claude", localModel: null }],
       };
     },
 
-    /** Sources of every enabled connection, one after the other. */
-    async extraSources({ register } = {}) {
+    /** Sources of every enabled connection, one after the other. `localOnly`
+     *  (a briefing written by the local model): the claude.ai connectors are
+     *  read by a Claude process, so they are not read at all and reported as
+     *  unavailable, never as "nothing new". */
+    async extraSources({ register, localOnly = false } = {}) {
       const out = [];
       for (const listed of q.all.all()) {
         if (stoppedNow()) break;
@@ -164,6 +167,10 @@ export function createConnections({ db, log = () => {}, now = Date.now, deps }) 
         // earlier one was read means not read at all.
         const r = q.get.get(listed.id);
         if (!r || !r.enabled || !kindOn(r.kind)) continue;
+        if (localOnly && CONNECTOR_KINDS.includes(r.kind)) {
+          out.push({ connId: r.id, src: { id: sourceIdOf(r.id), title: r.title, status: "error", count: null, newCount: null, fetchedAt: new Date(now()).toISOString(), text: "" } });
+          continue;
+        }
         const src = await collectOne(r, { register });
         if (src) out.push({ connId: r.id, src });
       }

@@ -1,0 +1,157 @@
+// One run of a model on this machine (Ollama), for automations with
+// `"engine": "local"` and for follow-up questions in the chats they create.
+// The text holds other people's mail, calendar and CRM entries; with this
+// engine it does not leave the machine:
+//
+//   - fixed loopback address, no redirects. OLLAMA_HOST and every other
+//     environment variable are ignored on purpose: the service may be moved
+//     for ordinary chats, never for this one;
+//   - before any text is sent, the service must positively describe the model
+//     as one that runs here (an Ollama tag can stand for a cloud model);
+//   - nothing falls back to another engine. If this fails, the run fails.
+//
+// Same contract as runIsolatedClaude (isolated-claude.mjs): no tools, resolves
+// and never rejects, and a run that did not end cleanly keeps no text.
+
+import { MAX_ANSWER_CHARS, SUMMARIZE_DEADLINE_MS } from "./isolated-claude.mjs";
+
+export const LOCAL_ORIGIN = "http://127.0.0.1:11434";
+const SHOW_TIMEOUT_MS = 10_000;
+const MAX_LINE_CHARS = 4 * 1024 * 1024;
+const MAX_OUTPUT_TOKENS = 6000;
+const MIN_CONTEXT = 16_384;
+const MAX_CONTEXT = 131_072;
+const NAME_RE = /^[a-z0-9][a-z0-9._:/-]{0,179}$/i;
+
+/** A model name that may be configured. Cloud models are named as such. */
+export function isLocalModelName(name) {
+  return typeof name === "string" && NAME_RE.test(name) && !/cloud/i.test(name);
+}
+
+/**
+ * Context size for an input, or null if it is too long. German mail text
+ * measured 2.3 characters per token; 2 leaves room. Too small a context would
+ * make the service drop the beginning of the input without a word.
+ */
+export function contextFor(chars) {
+  const need = Math.ceil(chars / 2) + MAX_OUTPUT_TOKENS;
+  const ctx = Math.max(MIN_CONTEXT, Math.ceil(need / 8192) * 8192);
+  return ctx > MAX_CONTEXT ? null : ctx;
+}
+
+class RunError extends Error {
+  constructor(cls, problem) { super(problem); this.cls = cls; this.problem = problem; }
+}
+
+/**
+ * Run once. Resolves (never rejects) with
+ *   { ok, text, truncated, usage: {in,out}|null, durationMs, errorClass, problems }
+ * errorClass ∈ null | "local_unavailable" | "summarize_timeout" | "summarize_failed" | "stopped".
+ */
+export async function runIsolatedLocal({ model, input, deadlineMs = SUMMARIZE_DEADLINE_MS, maxChars = MAX_ANSWER_CHARS,
+  onText = null, register = null, fetchFn = fetch, now = Date.now }) {
+  const started = now();
+  const ac = new AbortController();
+  // Why the run was aborted; the first reason stays.
+  let aborted = null;
+  const abort = (cls) => { if (!aborted) { aborted = cls; ac.abort(); } };
+  const handle = { stop: () => abort("stopped"), killNow: () => abort("stopped") };
+  const deadline = setTimeout(() => abort("summarize_timeout"), deadlineMs);
+  register?.(handle, true);
+
+  const post = (path, body, signal) => fetchFn(LOCAL_ORIGIN + path, {
+    method: "POST", redirect: "error", signal, headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+
+  let text = "";
+  let truncated = false;
+  let usage = null;
+  let errorClass = null;
+  let problems = [];
+  try {
+    if (!isLocalModelName(model)) throw new RunError("local_unavailable", "not_local");
+    const numCtx = contextFor(input.length);
+    if (numCtx === null) throw new RunError("summarize_failed", "input_too_long");
+    await checkRunsHere(model, post, ac.signal);
+    ac.signal.throwIfAborted();
+    let res;
+    try {
+      // Streamed: Node gives up on a response without headers after 300 s, and
+      // reading a long input can take longer than that.
+      res = await post("/api/chat", {
+        model, stream: true, think: false, truncate: false, shift: false,
+        messages: [{ role: "user", content: input }],
+        options: { temperature: 0.2, num_ctx: numCtx, num_predict: MAX_OUTPUT_TOKENS },
+      }, ac.signal);
+    } catch { throw new RunError("local_unavailable", "unreachable"); }
+    if (!res.ok || !res.body) throw new RunError("local_unavailable", "refused");
+    const end = await readAnswer(res.body, (delta) => {
+      if (truncated) return;
+      const room = maxChars - text.length;
+      if (delta.length > room) { delta = delta.slice(0, room); truncated = true; }
+      text += delta;
+    });
+    const tin = end.prompt_eval_count, tout = end.eval_count;
+    // Without the counts nobody can tell whether the whole input was read.
+    if (!Number.isInteger(tin) || !Number.isInteger(tout)) throw new RunError("summarize_failed", "no_counts");
+    if (tin + tout >= numCtx) throw new RunError("summarize_failed", "context_full");
+    if (!text.trim()) throw new RunError("summarize_failed", "empty");
+    usage = { in: tin, out: tout };
+    ac.signal.throwIfAborted();
+  } catch (e) {
+    errorClass = aborted || (e instanceof RunError ? e.cls : "summarize_failed");
+    problems = [aborted ? "aborted" : e instanceof RunError ? e.problem : "broken_stream"];
+    // Closes the connection, which ends the computation in the service too.
+    ac.abort();
+    text = ""; truncated = false; usage = null;
+  } finally {
+    clearTimeout(deadline);
+    register?.(handle, false);
+  }
+  if (!errorClass) onText?.(text);
+  return { ok: !errorClass, text, truncated, usage, durationMs: now() - started, errorClass, problems };
+}
+
+/** The service must say that this model is stored and computed here. */
+async function checkRunsHere(model, post, signal) {
+  let info;
+  try {
+    const res = await post("/api/show", { model }, AbortSignal.any([signal, AbortSignal.timeout(SHOW_TIMEOUT_MS)]));
+    if (!res.ok) throw new Error("status");
+    info = await res.json();
+  } catch { throw new RunError("local_unavailable", "unreachable"); }
+  if (!info || typeof info !== "object" || info.remote_model || info.remote_host || !info.details?.parameter_size
+    || !Array.isArray(info.capabilities) || !info.capabilities.includes("completion")) {
+    throw new RunError("local_unavailable", "not_local");
+  }
+}
+
+/** Reads the NDJSON answer. Returns the final object, throws on anything else. */
+async function readAnswer(body, addText) {
+  const decoder = new TextDecoder();
+  let buf = "";
+  let end = null;
+  const feed = (line) => {
+    if (!line.trim()) return;
+    if (end) throw new RunError("summarize_failed", "output_after_end");
+    let ev;
+    try { ev = JSON.parse(line); } catch { throw new RunError("summarize_failed", "unreadable_output"); }
+    if (!ev || typeof ev !== "object" || ev.error) throw new RunError("summarize_failed", "service_error");
+    // No tool was offered, so a call to one is not an answer.
+    if (ev.message?.tool_calls?.length) throw new RunError("summarize_failed", "tool_call");
+    if (typeof ev.message?.content === "string") addText(ev.message.content);
+    if (ev.done === true) {
+      if (ev.done_reason !== "stop") throw new RunError("summarize_failed", ev.done_reason === "length" ? "answer_too_long" : "not_finished");
+      end = ev;
+    }
+  };
+  for await (const chunk of body) {
+    buf += decoder.decode(chunk, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); feed(line); }
+    if (buf.length > MAX_LINE_CHARS) throw new RunError("summarize_failed", "unreadable_output");
+  }
+  feed(buf + decoder.decode());
+  if (!end) throw new RunError("summarize_failed", "not_finished");
+  return end;
+}

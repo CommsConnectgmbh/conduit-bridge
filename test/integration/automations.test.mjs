@@ -414,3 +414,40 @@ case "$2" in prs) echo '[{"url":"https://github.com/acme/app/pull/7","title":"Fi
   await stopBridge();
   renameSync(join(dir, "db", "automations.json.off"), join(dir, "db", "automations.json"));
 });
+
+// Once an automation is set to the local model, questions in its chats never
+// reach Claude, also when the local model cannot answer. The model named here
+// is installed nowhere, so the result is the same with and without Ollama.
+test("local engine: a follow-up never falls back to Claude", { skip: !POSIX, timeout: 60_000 }, async () => {
+  await stopBridge();
+  const file = join(dir, "db", "automations.json");
+  const cfg = JSON.parse(readFileSync(file, "utf8"));
+  const write = (extra) => writeFileSync(file, JSON.stringify({ ...cfg, automations: cfg.automations.map((a) => (a.id === "briefing" ? { ...a, ...extra } : a)) }), { mode: 0o600 });
+  const claudeRuns = () => lines(fakeLog).length;
+  let chat = null;
+  const ask = async (n, message = /local AI model on this machine/) => {
+    bridge = await startBridge();
+    const c = await pairedClient();
+    const sid = (await c.call("GET", "/api/sessions")).body.sessions.find((s) => s.automationId === "briefing").id;
+    chat = sid;
+    const before = claudeRuns();
+    const f = await client({ sid });
+    await f.send({ type: "prompt", content: "What time is the dentist?", userMessageId: `u-${n}`, assistantMessageId: `a-${n}`, engine: "claude" });
+    const end = await f.waitFor(isTerminal(`a-${n}`), "local follow-up");
+    assert.equal(f.frames.find((x) => x.type === "started").engine, "local");
+    assert.equal(end.type, "error");
+    assert.match(end.message, message);
+    assert.equal(claudeRuns(), before, "Claude was not started");
+    await f.close(); await c.close(); await stopBridge();
+  };
+  write({ engine: "local", localModel: "conduit-test-not-installed:0b" });
+  await ask("local1");
+  write({});
+  await ask("local2"); // set back to Claude: this chat stays local
+  // The whole chat goes to the local model or none of it.
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(join(dir, "db", "db.sqlite"));
+  db.prepare("UPDATE messages SET content = ? WHERE id = (SELECT id FROM messages WHERE session_id = ? AND role = 'assistant' AND content != '' LIMIT 1)").run("x".repeat(300_000), chat);
+  db.close();
+  await ask("local3", /too long for the local AI model/);
+});

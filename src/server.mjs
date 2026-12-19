@@ -51,6 +51,7 @@ import { createSpeaker, findIds } from "./speaker.mjs";
 import { PLAYER_ID } from "./sonos.mjs";
 import { createPhase4 } from "./phase4.mjs";
 import { runIsolatedClaude } from "./isolated-claude.mjs";
+import { runIsolatedLocal } from "./isolated-local.mjs";
 import { followUpPrompt } from "./automation-text.mjs";
 import { getAssistantTurn, sessionOrigin, setTurnOrigin, setTurnEnd, kvGet, kvSet, reserveScoutSession, liveScoutIds } from "./db.mjs";
 import { createClaudeLogin } from "./claude-login.mjs";
@@ -3695,7 +3696,8 @@ function retryOutcome(rt, sid, userMessageId) {
  * A question in a chat that an automation created. Runs in the scheduled
  * profile (isolated-claude.mjs): no tools, no MCP, no settings, no hooks, a
  * fresh process with this chat's own history as data. No queue: one answer at
- * a time in such a chat.
+ * a time in such a chat. A chat the local model wrote in, or whose automation is
+ * set to it, stays with the local model (schedule-engine.mjs).
  */
 const FOLLOW_UP_HISTORY_CHARS = 60_000;
 function handleScheduleFollowUp(rt, sid, email, msg, send) {
@@ -3706,34 +3708,46 @@ function handleScheduleFollowUp(rt, sid, email, msg, send) {
   const sess = getSession(sid, email);
   if (!sess) return reject("Session conflict (belongs to a different account).");
   const all = (listMessages(sid, email) || []).filter((m) => m.content && (m.role === "user" || m.role === "assistant"));
+  // Without phase 4 nobody knows what the automation is set to: refuse.
+  const choice = phase4?.followUp(sid, sessionOrigin(sid).automationId) || { engine: null, reason: "config" };
+  if (!choice.engine) {
+    return reject(choice.reason === "model" ? "Not started: this chat belongs to the local AI model, and none is set up."
+      : "Not started: automations.json on the bridge could not be used, so it is unclear which AI may read this chat.");
+  }
+  const local = choice.engine === "local";
+  // The local model gets the whole chat or refuses it as too long; leaving out
+  // the beginning would drop the briefing itself without a word.
+  const limit = local ? Infinity : FOLLOW_UP_HISTORY_CHARS;
   const history = [];
   let size = 0;
-  for (let i = all.length - 1; i >= 0 && size < FOLLOW_UP_HISTORY_CHARS; i--) {
-    const content = all[i].content.slice(0, FOLLOW_UP_HISTORY_CHARS - size);
+  for (let i = all.length - 1; i >= 0 && size < limit; i--) {
+    const content = all[i].content.slice(0, limit - size);
     size += content.length;
     history.unshift({ role: all[i].role, content });
   }
-  const model = process.env.CLAUDE_MODEL || null;
+  const engine = choice.engine;
+  const model = local ? choice.model : process.env.CLAUDE_MODEL || null;
   const userMsgId = msg.userMessageId || cryptoRandom();
   try { insertUserMessage(sid, userMsgId, msg.content); } catch { /* dup id ignored */ }
-  const assistantId = newAssistantId(sid, msg.assistantMessageId, userMsgId, model, "claude");
+  const assistantId = newAssistantId(sid, msg.assistantMessageId, userMsgId, model, engine);
   try { setTurnOrigin(sid, assistantId, "schedule", "scheduled"); } catch {}
-  broadcast(rt, { type: "started", userMessageId: userMsgId, assistantMessageId: assistantId, engine: "claude", turnStatus: "running" });
+  broadcast(rt, { type: "started", userMessageId: userMsgId, assistantMessageId: assistantId, engine, turnStatus: "running" });
   let handle = null;
   let dead = false;
   const inflight = {
     assistantId, userMessageId: userMsgId, content: "", done: false, errorMsg: null, seq: 0,
-    startedAt: Date.now(), lastOutputAt: Date.now(), activeTools: new Map(), engine: "claude", model, warm: false,
+    startedAt: Date.now(), lastOutputAt: Date.now(), activeTools: new Map(), engine, model, warm: false,
     origin: "schedule", profile: "scheduled",
     proc: { stop: () => { handle?.stop(); }, killNow: () => { handle?.killNow?.(); }, isDead: () => dead },
   };
   rt.inflight = inflight;
   rt.lastUsed = Date.now();
-  recordTurnAccepted(rt, { state: "running", assistantId, userMessageId: userMsgId, engine: "claude", model });
+  recordTurnAccepted(rt, { state: "running", assistantId, userMessageId: userMsgId, engine, model });
   let tmp = null;
   try { tmp = mkdtempSync(join(tmpdir(), "conduit-followup-")); } catch { /* falls back to the bridge dir below */ }
-  runIsolatedClaude({
-    bin: CLAUDE_BIN, input: followUpPrompt({ history, question: msg.content }), cwd: tmp || CWD, model,
+  const run = local ? runIsolatedLocal : (o) => runIsolatedClaude({ ...o, bin: CLAUDE_BIN, cwd: tmp || CWD });
+  run({
+    input: followUpPrompt({ history, question: msg.content }), model,
     register: (h, on) => { if (on) handle = h; },
     onText: (d) => { inflight.lastOutputAt = Date.now(); emitChunk(rt, inflight, inflight.content + d); },
   }).then((r) => {
@@ -3746,7 +3760,9 @@ function handleScheduleFollowUp(rt, sid, email, msg, send) {
       broadcast(rt, { type: "done", assistantMessageId: assistantId, turnStatus: "ok" });
     } else {
       const stopped = r.errorClass === "stopped" || inflight.abortedByStop;
-      const message = stopped ? "Stopped." : r.errorClass === "summarize_timeout" ? "The answer took too long and was stopped." : "The answer could not be written.";
+      const message = stopped ? "Stopped." : r.errorClass === "summarize_timeout" ? "The answer took too long and was stopped."
+        : r.errorClass === "local_unavailable" ? "The local AI model on this machine could not be used."
+        : r.problems?.includes("input_too_long") ? "This chat is too long for the local AI model." : "The answer could not be written.";
       const state = stopped ? "interrupted" : "error";
       // The attach replay reads errorMsg: without it a reconnecting app was
       // told "done" for an answer that failed.
