@@ -112,7 +112,7 @@ export function createE2eEndpoint(deps) {
       const oldest = set.values().next().value;
       oldest.goaway(GOAWAY.TOO_MANY, "too many sessions");
     }
-    const auth = { email: device.email, deviceId: device.device_id, jti: null, sid: null, e2e: true };
+    const auth = { email: device.email, deviceId: device.device_id, jti: null, sid: null, e2e: true, scoutLocks: result.hello?.scoutLocks === 1 };
     deps.log("info", "e2e_session_open", { device: device.device_id });
     const mine = sessionsByEmail.get(device.email) || new Set();
     sessionsByEmail.set(device.email, mine);

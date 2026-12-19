@@ -2,6 +2,7 @@
 // other module can spawn a process (see bridge-secrets.mjs).
 import { VAPID_ENV_KEY } from "./bridge-secrets.mjs";
 import http from "node:http";
+import { businessAvailable, guardedScoutStart } from "./scout-business.mjs";
 import { spawn } from "node:child_process";
 import { existsSync, appendFileSync, statSync, writeFileSync, realpathSync, mkdtempSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -51,15 +52,17 @@ import { PLAYER_ID } from "./sonos.mjs";
 import { createPhase4 } from "./phase4.mjs";
 import { runIsolatedClaude } from "./isolated-claude.mjs";
 import { followUpPrompt } from "./automation-text.mjs";
-import { sessionOrigin, setTurnOrigin, setTurnEnd, kvGet, kvSet } from "./db.mjs";
+import { getAssistantTurn, sessionOrigin, setTurnOrigin, setTurnEnd, kvGet, kvSet, reserveScoutSession, liveScoutIds } from "./db.mjs";
 import { createClaudeLogin } from "./claude-login.mjs";
 import { createTodos } from "./todos.mjs";
+import { createScoutNotify } from "./scout-notify.mjs";
 import { createConnections } from "./connections.mjs";
 import { connectorEnv } from "./collectors.mjs";
 import { checkExecutable } from "./automations-config.mjs";
 
 // Automations, week view, Web Push; created just before listen (see below).
 let phase4 = null;
+let scoutNotify = null;
 // Claude sign-in watch and phone sign-in (claude-login.mjs); created with phase4.
 let claudeLogin = null;
 
@@ -1117,7 +1120,7 @@ async function handleApi(req, res, u, auth) {
       // emergencyStop: POST /api/emergency-stop|release; readOnly: prompt
       // frames take `readOnly: true`; spokenReplies: prompt frames take
       // `spoken: true` (short answer first, details after a "---" line).
-      features: { turnStatus: 1, emergencyStop: 1, readOnly: 1, spokenReplies: 1, ...(phase4 ? phase4.features() : {}), ...(todos ? { todos: 1 } : {}), ...(connections && isLoginOwner(email) ? { connections: 1 } : {}), ...(claudeLogin && isLoginOwner(email) ? { claudeLogin: 1 } : {}) },
+      features: { turnStatus: 1, emergencyStop: 1, readOnly: 1, spokenReplies: 1, ...(phase4 ? phase4.features() : {}), ...(todos ? { todos: 1 } : {}), ...(scoutNotify ? { scoutNotify: 1 } : {}), ...(connections && isLoginOwner(email) ? { connections: 1 } : {}), ...(claudeLogin && isLoginOwner(email) ? { claudeLogin: 1 } : {}) },
       emergencyStop: emergency.status(),
       claudeLogin: claudeLogin && isLoginOwner(email) ? publicLoginStatus() : null,
     });
@@ -1280,6 +1283,36 @@ async function handleApi(req, res, u, auth) {
 
   // Die Liste kommt unverändert aus der Registry — eine weitere Engine taucht
   // hier auf, sobald sie dort eingetragen ist, ohne Eingriff im Handler.
+  if (path === "/api/scout/access" && req.method === "GET") {
+    const sid = u.searchParams.get("sid");
+    const engine = getEngine("codex");
+    const available = !enginePolicyBlock(engine) && engine.isAvailable();
+    if (!available) scoutBindingLost();
+    let detail = { ok:false, reason:"engine" };
+    if (available && auth.scoutLocks) {
+      detail = !isUuid(sid) || sessionOrigin(sid).origin === "schedule"
+        ? { ok:false, reason:"chat" } : await scoutAccessDetail(engine,sid,email);
+    }
+    const business = detail.ok === true;
+    if (auth.scoutLocks && !business && isUuid(sid) && ownsScoutReservation(sid,email)) revokeScout(runtime.get(sid));
+    // The reason only explains a refusal. It never carries account data,
+    // paths, versions or error text, and it changes no decision.
+    const reason = auth.scoutLocks && !business
+      ? (process.platform === "win32" ? "platform" : detail.reason || "timeout") : null;
+    return json(res, 200, { ok: true, business, ...(reason ? { reason } : {}) });
+  }
+  // Notices while the app is closed: the automations' owner switches them.
+  if (path === "/api/scout/notify" && scoutNotify && (req.method === "GET" || req.method === "POST")) {
+    if (!auth.scoutLocks || !phase4?.isOwner(auth)) return json(res, 200, { ok: true, available: false, enabled: false, channel: null });
+    if (req.method === "POST") {
+      const b = await readJson(req) || {};
+      if (typeof b.enabled !== "boolean") return json(res, 400, { ok: false, error: "enabled must be true or false" });
+      if (b.enabled && !phase4.scoutChannel()) return json(res, 409, { ok: false, error: "no_channel" });
+      scoutNotify.set(email, b.enabled);
+    }
+    const channel = phase4.scoutChannel();
+    return json(res, 200, { ok: true, available: true, enabled: scoutNotify.enabled(email), channel });
+  }
   if (path === "/api/engines" && req.method === "GET") {
     return json(res, 200, {
       ok: true,
@@ -1289,14 +1322,18 @@ async function handleApi(req, res, u, auth) {
   }
 
   if (path === "/api/sessions" && req.method === "GET") {
-    const rows = listSessions(email);
+    const all = listSessions(email);
+    const allowed = await historyFilter(all.map(r=>r.id),auth,scoutLater(u,auth));
+    const rows = all.filter(r=>allowed(r.id));
     return json(res, 200, {
       ok: true,
+      ...(allowed.pending ? { scoutPending:true } : {}),
       sessions: rows.map((r) => ({
         id: r.id,
-        title: r.title,
+        ...(kvGet("scout.v1:" + r.id) === "1" ? { scout:true } : {}),
+        title: kvGet("scout.v1:" + r.id) === "1" ? "Conduit Scout" : r.title,
         updatedAt: r.updated_at,
-        cwd: r.cwd || null,
+        cwd: kvGet("scout.v1:"+r.id)==="1" ? null : r.cwd || null,
         engine: r.engine || "claude",
         model: r.model || null,
         origin: r.origin === "schedule" ? "schedule" : "live",
@@ -1322,9 +1359,20 @@ async function handleApi(req, res, u, auth) {
     // Clamp: `?limit=99999999` would otherwise walk the whole history into one
     // JSON response for a sidebar that shows a couple of dozen rows.
     const limit = Math.min(100, Math.max(1, Number(u.searchParams.get("limit")) || 40));
-    const r = searchHistory(email, q, { limit });
+    // Hidden rows must not use up the limit, or a hidden hit would displace
+    // visible ones and show through their absence.
+    const later = scoutLater(u,auth);
+    let r = searchHistory(email, q, { limit, ...(later ? { hidden: id => kvGet("scout.v1:"+id) !== null } : {}) });
+    const idsOf = x => [...x.sessions.map(y=>y.id), ...x.hits.map(y=>y.sessionId), ...x.steps.map(y=>y.sessionId)];
+    const allowed = await historyFilter(idsOf(r), auth, later);
+    // No await between this decision and the response.
+    if (idsOf(r).some(id => !allowed(id))) r = searchHistory(email, q, { limit, hidden: id => !allowed(id) });
+    r.sessions = r.sessions.filter(x=>allowed(x.id));
+    r.hits = r.hits.filter(x=>allowed(x.sessionId));
+    r.steps = r.steps.filter(x=>allowed(x.sessionId));
     return json(res, 200, {
       ok: true,
+      ...(allowed.pending ? { scoutPending:true } : {}),
       hits: r.hits,
       sessions: r.sessions,
       steps: r.steps,
@@ -1340,7 +1388,7 @@ async function handleApi(req, res, u, auth) {
   const stepM = path.match(/^\/api\/steps\/([A-Za-z0-9_-]+)$/);
   if (stepM && req.method === "GET") {
     const row = getAuditStep(stepM[1], email);
-    if (!row) return json(res, 404, { ok: false, error: "not found" });
+    if (!row || !(await historyFilter([row.session_id], auth))(row.session_id)) return json(res, 404, { ok: false, error: "not found" });
     const stored = row.output ? Buffer.byteLength(row.output, "utf8") : 0;
     return json(res, 200, {
       ok: true,
@@ -1369,7 +1417,9 @@ async function handleApi(req, res, u, auth) {
     const sinceTs = Number(u.searchParams.get("since")) || 0;
     const limit = Math.min(500, Math.max(1, Number(u.searchParams.get("limit")) || 150));
     const isBlocked = journal.enabled ? (sid) => { try { return !!blockedOf(journal.lastCheckpoint(sid)); } catch { return false; } } : null;
-    const { tasks, limited } = listTasks(email, { sinceTs, limit, isBlocked });
+    const { tasks: allTasks, limited } = listTasks(email, { sinceTs, limit, isBlocked });
+    const allowed = await historyFilter(allTasks.map(t=>t.sessionId),auth,scoutLater(u,auth));
+    const tasks = allTasks.filter(t=>allowed(t.sessionId));
     const live = new Map();
     for (const t of tasks) {
       if (live.has(t.sessionId)) continue;
@@ -1398,13 +1448,14 @@ async function handleApi(req, res, u, auth) {
       }
     }
     for (const t of tasks) {
+      if (kvGet("scout.v1:"+t.sessionId)==="1") t.scout = true;
       const l = live.get(t.sessionId);
       if (!l) continue;
       if (l.runningTask === t.id) { t.status = "running"; t.activeTools = l.activeTools; t.lastOutputAt = l.lastOutputAt; }
       const qi = l.queued.indexOf(t.id);
       if (qi >= 0) { t.status = "queued"; t.queuePosition = qi + 1; }
     }
-    return json(res, 200, { ok: true, tasks, limited, checkpoints, journal: { enabled: journal.enabled, ok: journal.status().ok } });
+    return json(res, 200, { ok: true, ...(allowed.pending ? { scoutPending:true } : {}), tasks, limited, checkpoints, journal: { enabled: journal.enabled, ok: journal.status().ok } });
   }
 
   if (path === "/api/audit" && req.method === "GET") {
@@ -1412,9 +1463,12 @@ async function handleApi(req, res, u, auth) {
     // Clamp: `?limit=99999999` would otherwise pull the whole audit table into
     // memory and JSON on every request.
     const limit = Math.min(2000, Math.max(1, Number(u.searchParams.get("limit")) || 500));
-    const rows = listAudit(email, { sinceTs, limit });
+    const events = listAudit(email, { sinceTs, limit });
+    const allowed = await historyFilter(events.map(r=>r.session_id),auth,scoutLater(u,auth));
+    const rows = events.filter(r=>allowed(r.session_id));
     return json(res, 200, {
       ok: true,
+      ...(allowed.pending ? { scoutPending:true } : {}),
       events: rows.map((r) => ({
         id: r.id,
         sessionId: r.session_id,
@@ -1427,11 +1481,20 @@ async function handleApi(req, res, u, auth) {
     });
   }
 
-  const m = path.match(/^\/api\/sessions\/([0-9a-f-]+)(\/messages|\/inflight)?$/i);
+  const scoutDelete = req.method === "DELETE" && path.match(/^\/api\/scout\/sessions\/([0-9a-f-]+)$/i);
+  if (scoutDelete && !auth.scoutLocks) return json(res,403,{ok:false,error:"Scout access unavailable"});
+  const m = scoutDelete || path.match(/^\/api\/sessions\/([0-9a-f-]+)(\/messages|\/inflight)?$/i);
   if (m) {
     const sid = m[1];
     const isMessages = m[2] === "/messages";
     const isInflight = m[2] === "/inflight";
+    // Finish reading a PATCH before checking the binding, so a delayed
+    // request body cannot outlive the access decision.
+    const patch = !isMessages && req.method === "PATCH" ? await readJson(req) || {} : null;
+    if (kvGet("scout.v1:"+sid)==="1" &&
+        !(await historyFilter([sid],auth))(sid)) {
+      return json(res,403,{ok:false,error:"Scout access unavailable"});
+    }
     if (isMessages && req.method === "GET") {
       const msgs = listMessages(sid, email);
       if (msgs === null) return json(res, 404, { ok: false, error: "not found" });
@@ -1446,6 +1509,7 @@ async function handleApi(req, res, u, auth) {
       const so = sessionOrigin(sid);
       return json(res, 200, {
         ok: true,
+        ...(kvGet("scout.v1:" + sid) === "1" ? { scout:true } : {}),
         origin: so.origin,
         automationId: so.automationId,
         // turnStatus/turnError: how each answer ended (see TURN_STATES in
@@ -1499,13 +1563,14 @@ async function handleApi(req, res, u, auth) {
       });
     }
     if (!isMessages && req.method === "DELETE") {
-      const r = deleteSession(sid, email);
-      // deleteSession is email-scoped in SQL, so changes === 0 means the session
-      // either doesn't exist or belongs to someone else. Tearing down the runtime
-      // anyway would let any authenticated caller SIGTERM a foreign session's
-      // live child and wipe its reconnect state.
-      if (!r.changes) return json(res, 404, { ok: false, error: "not found" });
-      if (journal.enabled) {
+      const r = deleteSession(sid, email, reservationOwner(sid, email),
+        isUuid(sid) ? discardedDraftKey(sid, email) : null, !!scoutDelete);
+      if (r.conflict) return json(res,409,{ok:false,error:"not a Scout chat"});
+      // Do not tear down any runtime unless the authenticated owner
+      // successfully deleted the session or its own empty reservation.
+      const { empty } = r;
+      if (!r.changes && !empty) return json(res, 404, { ok: false, error: "not found" });
+      if (!empty && journal.enabled) {
         journal.sessionEvent(sid, "deleted");
         // The agent's raw checkpoint file goes with the chat; the filtered
         // journal stays (it is the record that the chat existed and ended).
@@ -1541,10 +1606,10 @@ async function handleApi(req, res, u, auth) {
       rt?.inflight?.proc?.stop("session_delete");
       if (warmPool) warmPool.stop(sid);
       runtime.delete(sid);
-      return json(res, 200, { ok: true, deleted: r.changes });
+      return json(res, 200, { ok: true, deleted: empty ? 1 : r.changes });
     }
     if (!isMessages && req.method === "PATCH") {
-      const body = await readJson(req) || {};
+      const body = patch;
       const out = { ok: true };
       if (typeof body.title === "string") {
         const title = body.title.trim().slice(0, 120);
@@ -1708,12 +1773,26 @@ function maybeFlushQueue(rt) {
     turnStatus: "running",
   });
   log("info", "queue_flush_start", { sid: rt.sid, remaining: rt.promptQueue.length });
-  spawnInflight(rt, next.sess, next.content, next.assistantId, next.userMessageId, next.engine, next.model, { readOnly: next.readOnly === true, spoken: next.spoken === true });
+  spawnInflight(rt, next.sess, next.content, next.assistantId, next.userMessageId, next.engine, next.model, { readOnly: next.readOnly === true, spoken: next.spoken === true, scout: next.scout === true });
 }
 
 function broadcast(rt, obj) {
   const data = JSON.stringify(obj);
   for (const sub of rt.subscribers || []) {
+    if (rt.scout && !sub.scoutVerified) {
+      // A second prompt can arrive while a verified answer is streaming.
+      // Hold its frames only until the recheck completes. On overflow
+      // reconnect for the normal authoritative replay.
+      const pending = sub.scoutPending;
+      if (pending && !pending.overflow) {
+        pending.bytes += Buffer.byteLength(data);
+        if (pending.bytes > 2_000_000 || pending.frames.length >= 4096) {
+          pending.overflow = true;
+          try { sub.terminate(); } catch {}
+        } else pending.frames.push(data);
+      }
+      continue;
+    }
     try { sub.send(data); } catch {}
   }
 }
@@ -2256,7 +2335,9 @@ function spawnInflight(rt, sess, prompt, assistantId, userMessageId = null, engi
   const engineDef = resolveEngine(engine || rt.engine || sess.engine || DEFAULT_ENGINE_ID);
   // Switched off or misconfigured by the operator: say so before anything
   // runs. Never fall back to another engine, that would bypass the decision.
-  const blocked = enginePolicyBlock(engineDef);
+  const markedScout = kvGet("scout.v1:" + rt.sid) === "1";
+  const blocked = markedScout !== (opts.scout === true) ? "Scout session binding mismatch." :
+    opts.scout && engineDef.id !== "codex" ? "Scout requires Codex Business." : enginePolicyBlock(engineDef);
   if (blocked) {
     log("warn", "turn_blocked_by_policy", { sid: rt.sid, engine: engineDef.id });
     recordTurnEnd(rt, { assistantId, userMessageId, engine: engineDef.id, model, startedAt: Date.now(), content: "" }, "error", { error: blocked, kind: "policy" });
@@ -2266,8 +2347,8 @@ function spawnInflight(rt, sess, prompt, assistantId, userMessageId = null, engi
   }
   // Read-only only where the engine can enforce it itself (Claude's tool
   // options) or has no tools at all. Never run such a turn with full rights.
-  if (readOnly && !engineDef.supportsReadOnly && engineDef.capabilities?.tools !== false) {
-    const message = `${engineDef.name} cannot run read-only on this bridge. Switch the chat to Claude for read-only runs.`;
+  if (readOnly && (opts.scout || (!engineDef.supportsReadOnly && engineDef.capabilities?.tools !== false))) {
+    const message = opts.scout ? "Read-only Scout turns are not supported. No process was started." : `${engineDef.name} cannot run read-only on this bridge. Switch the chat to Claude for read-only runs.`;
     log("warn", "turn_blocked_read_only_unsupported", { sid: rt.sid, engine: engineDef.id });
     recordTurnEnd(rt, { assistantId, userMessageId, engine: engineDef.id, model, startedAt: Date.now(), content: "" }, "error", { error: message, kind: "policy" });
     broadcast(rt, { type: "error", message, assistantMessageId: assistantId, turnStatus: "error" });
@@ -2287,7 +2368,7 @@ function spawnInflight(rt, sess, prompt, assistantId, userMessageId = null, engi
   if (engineDef.usesWarmPool && warmPool) {
     return spawnInflightWarm(rt, sess, enginePrompt, assistantId, userMessageId, model || rt.model || sess.model, { readOnly });
   }
-  return runInflightTurn(engineDef, rt, sess, enginePrompt, assistantId, userMessageId, model || rt.model || sess.model, { readOnly });
+  return runInflightTurn(engineDef, rt, sess, enginePrompt, assistantId, userMessageId, model || rt.model || sess.model, { readOnly, scout: opts.scout });
 }
 
 // V3.0: stream the turn through the warm process pool (token-by-token, no boot).
@@ -2525,9 +2606,151 @@ function agentContextFor(sid) {
 }
 const ENGINES_WITH_JOURNAL_CONTEXT = new Set(["claude", "codex"]);
 
-function startChildTransport(engine, { cwd, args, hooks, sid = null }) {
-  const child = spawn(engine.bin, args, {
-    cwd, env: { ...process.env, ...(sid ? agentEnvFor(sid) : {}), FORCE_COLOR: "0" },
+// Only access checks can establish a binding. A turn may compare, never
+// adopt the current account, even on the first message of an empty chat.
+// Single-flight only while account/read is pending. Never cache the result
+// across checks. Per-session eligibility and turn-time checks stay separate.
+// Account probes share one local CLI identity. Invalidate all affected
+// subscribers, including sockets established before the account changed.
+// A later successful probe alone does not grant a socket access again.
+function revokeScout(rt) {
+  if (!rt?.scout) return;
+  rt.scoutRevision = (rt.scoutRevision || 0) + 1;
+  for (const ws of rt.subscribers) {
+    if (ws.scoutVerified || ws.scoutPending) {
+      try { ws.send(JSON.stringify({type:"scout_locked"})); } catch {}
+    }
+    ws.scoutVerified = false;
+    ws.scoutPending = null;
+  }
+}
+// Even an ordinary chat may show Scout rows, audit or search results
+// received over HTTP. Revoke those views once per owner transition.
+// Do not broadcast on every denied read: it could drive a refresh loop.
+let lastScoutOwner = null;
+function reconcileScoutSockets(owner) {
+  const changed = lastScoutOwner && lastScoutOwner !== owner;
+  lastScoutOwner = owner;
+  if (changed) {
+    for (const rt of runtime.values()) {
+      for (const ws of rt.subscribers) {
+        try { ws.send(JSON.stringify({type:"scout_invalidated"})); } catch {}
+      }
+    }
+  }
+  for (const [sid,rt] of runtime) {
+    if (rt.scout && (!owner || kvGet("scout.owner.v1:"+sid)!==owner)) revokeScout(rt);
+  }
+  return owner;
+}
+// The in-flight probe resolves to {owner,reason}. Every waiter shares that one
+// object, so a reason never outlives the probe that produced it.
+let scoutAccountProbe;
+let scoutAccessGeneration = 0;
+function scoutBindingLost() {
+  scoutAccessGeneration++;
+  reconcileScoutSockets(null);
+}
+function probeScoutDetail(engine) {
+  if (!scoutAccountProbe) {
+    let identity, why;
+    const generation = scoutAccessGeneration;
+    scoutAccountProbe = businessAvailable(engine.bin, sessionSpawnCwd(null), process.env, owner => {
+      identity = owner;
+      return true;
+    }, reason => { why = reason; }).then(ok => {
+      if (ok && generation !== scoutAccessGeneration) return { owner:null, reason:"account" };
+      return ok ? { owner:identity, reason:null } : { owner:null, reason:why || "timeout" };
+    }).catch(() => ({ owner:null, reason:"timeout" })).then(r => {
+      reconcileScoutSockets(r.owner);
+      return r;
+    }).finally(() => { scoutAccountProbe = null; });
+  }
+  return scoutAccountProbe;
+}
+function probeScoutOwner(engine) { return probeScoutDetail(engine).then(r => r.owner); }
+const scoutLater = (u,auth) => auth.scoutLocks && u.searchParams.get("scout") === "later";
+// Reading never reserves a new id. Batch the account check across a
+// single response. Recheck the stored binding after the asynchronous probe.
+// With later, never wait for or start a probe: show only unmarked entries
+// and flag .pending when an owned Scout chat is hidden. No revocation,
+// socket reconciliation or binding loss may come from this path.
+async function historyFilter(ids,{email,scoutLocks},later = false) {
+  // A pre-Scout tab on the same device cannot act on a revocation.
+  // Never send it protected data, even when the account is valid.
+  if (!scoutLocks) return id => kvGet("scout.v1:"+id) === null;
+  if (later) {
+    const plain = id => kvGet("scout.v1:"+id) === null;
+    // Independent of the request (query, since, limit, hits), so the flag
+    // cannot reveal what a hidden chat contains.
+    plain.pending = liveScoutIds().some(id => ownsScoutReservation(id,email));
+    return plain;
+  }
+  const marked = new Set(ids.filter(id=>kvGet("scout.v1:"+id)==="1"));
+  const engine = resolveEngine("codex");
+  const owner = marked.size && engine.id==="codex" && !enginePolicyBlock(engine) && engine.isAvailable()
+    ? await probeScoutOwner(engine) : null;
+  if (marked.size && !owner) reconcileScoutSockets(null);
+  return id => {
+    const marker=kvGet("scout.v1:"+id);
+    if (!marked.has(id)) return marker === null;
+    return marker==="1" && !!owner && ownsScoutReservation(id,email) &&
+      kvGet("scout.owner.v1:"+id)===owner;
+  };
+}
+function reservationOwner(sid, email) {
+  return createHash("sha256").update(JSON.stringify([sid, email])).digest("hex");
+}
+function discardedDraftKey(sid, email) {
+  return "scout.discarded.v1:" + reservationOwner(sid, email);
+}
+function ownsScoutReservation(sid, email) {
+  return kvGet("scout.principal.v1:" + sid) === reservationOwner(sid, email);
+}
+function scoutAccessFor(engine,sid,email) {
+  return scoutAccessDetail(engine,sid,email).then(r => r.ok);
+}
+function scoutAccessDetail(engine,sid,email) {
+  const marker = "scout.v1:" + sid;
+  const key = "scout.owner.v1:" + sid;
+  function eligible() {
+    if (kvGet(discardedDraftKey(sid, email)) !== null) return false;
+    const existing = sessionOwner(sid);
+    const marked = kvGet(marker);
+    if (marked !== null) return marked === "1" && ownsScoutReservation(sid, email) && !!kvGet(key) && (existing === null || existing === email);
+    // Never adopt an existing thread, a queued turn or a partial binding.
+    const rt = runtime.get(sid);
+    return existing === null && !kvGet(key) && !rt?.inflight && !rt?.promptQueue?.length;
+  }
+  if (!eligible()) return Promise.resolve({ ok:false, reason:"chat" });
+  return probeScoutDetail(engine).then(({owner,reason}) => {
+    // Each pending ID may have been deleted, queued or claimed independently.
+    if (!owner) return { ok:false, reason };
+    if (!eligible()) return { ok:false, reason:"chat" };
+    if (kvGet(marker) === "1") return kvGet(key) === owner ? { ok:true } : { ok:false, reason:"account" };
+    return reserveScoutSession(sid, reservationOwner(sid, email), owner) ? { ok:true } : { ok:false, reason:"chat" };
+  }).catch(() => ({ ok:false, reason:"timeout" }));
+}
+
+function startChildTransport(engine, { cwd, args, hooks, sid = null, scout = null }) {
+  const env = { ...process.env, ...(sid ? agentEnvFor(sid) : {}), FORCE_COLOR: "0" };
+  if (scout) return guardedScoutStart(engine.bin, cwd, env, {
+    // Briefings and tasks may contain untrusted text. Task edits go via
+    // the paired app API, never through an unrestricted shell.
+    ...scout, sandbox: "read-only",
+    hooks: { ...hooks, onFailure(message, lostBinding) {
+      // Only a generic terminal status goes out before revocation. A
+      // private CLI may detect account loss without any HTTP probe.
+      try { hooks.onFailure(message); } finally { if (lostBinding) scoutBindingLost(); }
+    } },
+    bind: owner => kvGet("scout.owner.v1:" + sid) === owner,
+  });
+  return launchChild(engine.bin, cwd, env, args, hooks);
+}
+
+function launchChild(bin, cwd, env, args, hooks) {
+  const child = spawn(bin, args, {
+    cwd, env,
     stdio: ["ignore", "pipe", "pipe"],
   });
   // See the Alexa path: decode across chunk boundaries, not per chunk.
@@ -2681,8 +2904,10 @@ function runInflightTurn(engine, rt, sess, prompt, assistantId, userMessageId = 
   // jetzt auch ins Runtime-Objekt — sonst sucht der nächste Turn sie dort
   // vergeblich und fängt die Unterhaltung von vorn an.
   if (resumeId) rt[engine.conversation.rtField] = resumeId;
-  const journalContext = ENGINES_WITH_JOURNAL_CONTEXT.has(engine.id) ? agentContextFor(rt.sid) : null;
-  let finalPrompt = engine.preparePrompt({ prompt, sid: rt.sid, email: sess?.user_email, userMessageId, resumeId });
+  const journalContext = !opts.scout && ENGINES_WITH_JOURNAL_CONTEXT.has(engine.id) ? agentContextFor(rt.sid) : null;
+  // Only resume the authenticated Codex thread. Reconstructing from the
+  // local transcript would include messages rejected before turn/start.
+  let finalPrompt = opts.scout ? prompt : engine.preparePrompt({ prompt, sid: rt.sid, email: sess?.user_email, userMessageId, resumeId });
   // Codex has no system-prompt option for `exec`; the context goes ahead of
   // the prompt, marked as coming from the bridge.
   if (journalContext && engine.id === "codex") {
@@ -2891,12 +3116,13 @@ function runInflightTurn(engine, rt, sess, prompt, assistantId, userMessageId = 
         systemAppend: engine.id === "claude" ? journalContext : null,
         readOnly,
       });
-      proc = startChildTransport(engine, { cwd: spawnCwd, args, hooks, sid: ENGINES_WITH_JOURNAL_CONTEXT.has(engine.id) ? rt.sid : null });
+      proc = startChildTransport(engine, { cwd: spawnCwd, args, hooks, scout: opts.scout ? {prompt:finalPrompt,model:targetModel,resumeId,readOnly} : null, sid: ENGINES_WITH_JOURNAL_CONTEXT.has(engine.id) ? rt.sid : null });
     }
   } catch (e) {
     // Without the wrap-up the queue would sit here forever: no inflight is ever
     // created, so nothing later calls maybeFlushQueue.
-    inflight.errorMsg = engine.messages.spawnFailed(e.message);
+    if (opts.scout) scoutBindingLost();
+    inflight.errorMsg = opts.scout ? "Scout could not verify the local Business profile." : engine.messages.spawnFailed(e.message);
     recordTurnEnd(rt, inflight, "error", { error: inflight.errorMsg, kind: "spawn" });
     broadcast(rt, { type: "error", message: inflight.errorMsg, assistantMessageId: assistantId, turnStatus: "error" });
     rt.inflight = null;
@@ -2981,6 +3207,7 @@ function handleSocket(ws) {
 
   // Subscribe this WS to the session runtime so all broadcasts reach it.
   const rt = ensureRt(sid);
+  let stopGeneration = 0;
   rt.subscribers.add(ws);
   rt.lastUsed = Date.now();
   // A new subscriber means someone's back — cancel any pending orphan kill.
@@ -3024,6 +3251,40 @@ function handleSocket(ws) {
         log("warn", "ws_frame_foreign_sid", { sid, email, frame: msg.type });
         send({ type: "error", message: "Session conflict (belongs to a different account)." });
         try { ws.close(); } catch {}
+        return;
+      }
+    }
+
+    if ((msg.type === "attach" || msg.type === "prompt" || msg.type === "stop") && kvGet("scout.v1:"+sid)==="1") {
+      if (!ws.auth.scoutLocks) {
+        send({type:"error",assistantMessageId:msg.assistantMessageId,message:"Scout access unavailable."});
+        return;
+      }
+      rt.scout = true;
+      const stopping = msg.type === "stop";
+      // A prompt and an immediate stop share a socket and pending check.
+      // Invalidate only the earlier frames of this socket before awaiting.
+      const generation = stopping ? ++stopGeneration : stopGeneration;
+      const stoppedTurn = stopping ? rt.inflight : null;
+      const revision = rt.scoutRevision;
+      if (!ws.scoutCheck) {
+        if (ws.scoutVerified) ws.scoutPending = { frames:[], bytes:0 };
+        ws.scoutVerified = false;
+        ws.scoutCheck = historyFilter([sid],ws.auth).then(allowed => {
+          const pending = ws.scoutPending;
+          if (revision !== rt.scoutRevision || !allowed(sid) || pending?.overflow || !rt.subscribers.has(ws)) return false;
+          ws.scoutVerified = true;
+          for (const data of pending?.frames || []) {
+            try { ws.send(data); } catch {}
+          }
+          return true;
+        }).catch(()=>false).finally(()=>{
+          ws.scoutPending = ws.scoutCheck = null;
+        });
+      }
+      if (!(await ws.scoutCheck) || revision !== rt.scoutRevision || !rt.subscribers.has(ws) || generation !== stopGeneration ||
+          (stopping && stoppedTurn !== rt.inflight)) {
+        send({type:"error",assistantMessageId:msg.assistantMessageId,message:"Scout access unavailable."});
         return;
       }
     }
@@ -3082,6 +3343,25 @@ function handleSocket(ws) {
       // Part of a spoken conversation: ask for a short answer that reads well
       // aloud (spoken.mjs). Changes only the wording, never the rights.
       const spoken = msg.spoken === true;
+      // A second device can open a Scout conversation through normal history.
+      // Keep the restriction even if that client no longer has the local ID.
+      const scoutKey = "scout.v1:" + sid;
+      const marker = kvGet(scoutKey);
+      if (marker === "deleted" || marker === "retired" || (marker === "1" && !ownsScoutReservation(sid, email)) ||
+          kvGet(discardedDraftKey(sid, email)) !== null) {
+        send({ type:"error", assistantMessageId:msg.assistantMessageId, message:"This chat was deleted." });
+        return;
+      }
+      const markedScout = marker === "1";
+      const scout = markedScout || msg.scout === true;
+      if (scout && (!markedScout || msg.engine !== "codex" || sessionOrigin(sid).origin === "schedule")) {
+        send({ type: "error", assistantMessageId: msg.assistantMessageId, message: "Scout needs a live Codex chat." });
+        return;
+      }
+      if (scout && readOnly) {
+        send({ type:"error", assistantMessageId:msg.assistantMessageId, message:"Read-only Scout turns are not supported. No process was started." });
+        return;
+      }
       const promptBytes = Buffer.byteLength(msg.content, "utf8");
       if (promptBytes > MAX_PROMPT_BYTES) {
         send({ type: "error", assistantMessageId: msg.assistantMessageId, message: `Message too long (${promptBytes} bytes, max ${MAX_PROMPT_BYTES}). Please attach it as a file.` });
@@ -3181,7 +3461,7 @@ function handleSocket(ws) {
             const qUser = msg.userMessageId || cryptoRandom();
             try { insertUserMessage(sid, qUser, msg.content); } catch { /* dup id ignored */ }
             const qAsst = newAssistantId(sid, msg.assistantMessageId, qUser, targetModel, targetEngine);
-            rt.promptQueue.push({ content: msg.content, userMessageId: qUser, assistantId: qAsst, sess: sess2, engine: targetEngine, model: targetModel, readOnly, spoken });
+            rt.promptQueue.push({ content: msg.content, userMessageId: qUser, assistantId: qAsst, sess: sess2, engine: targetEngine, model: targetModel, readOnly, spoken, scout });
             recordTurnAccepted(rt, { state: "queued", assistantId: qAsst, userMessageId: qUser, engine: targetEngine, model: targetModel, queuePosition: rt.promptQueue.length });
             broadcast(rt, { type: "queued", userMessageId: qUser, assistantMessageId: qAsst, queuePosition: rt.promptQueue.length, turnStatus: "queued" });
             rt.inflight = null;
@@ -3220,7 +3500,7 @@ function handleSocket(ws) {
             engine: targetEngine,
             model: targetModel,
             readOnly,
-            spoken,
+            spoken, scout,
           });
           recordTurnAccepted(rt, { state: "queued", assistantId: qAssistantId, userMessageId: qUserMsgId, engine: targetEngine, model: targetModel, queuePosition: rt.promptQueue.length });
           broadcast(rt, {
@@ -3265,7 +3545,7 @@ function handleSocket(ws) {
       rt.claudeSessionId = sess.claude_session_id || rt.claudeSessionId || null;
       rt.lastUsed = Date.now();
 
-      spawnInflight(rt, sess, msg.content, assistantId, userMsgId, targetEngine, targetModel, { readOnly, spoken });
+      spawnInflight(rt, sess, msg.content, assistantId, userMsgId, targetEngine, targetModel, { readOnly, spoken, scout });
     }
    } catch (e) {
      log("error", "ws_message_failed", { sid, err: String(e?.stack || e).slice(0, 500) });
@@ -3808,6 +4088,33 @@ try {
   log("error", "phase4_init_failed", { err: String(e?.message || e).slice(0, 200) });
 }
 
+/** Ordinary chats whose latest answer failed, or that say they are blocked. */
+function stuckChats(email) {
+  const isBlocked = journal.enabled ? (sid) => { try { return !!blockedOf(journal.lastCheckpoint(sid)); } catch { return false; } } : null;
+  const seen = new Set(), out = [];
+  for (const t of listTasks(email, { sinceTs: Date.now() - 2 * 86400_000, limit: 150, isBlocked }).tasks) {
+    if (seen.has(t.sessionId)) continue;
+    seen.add(t.sessionId);
+    // Scout chats stay out; briefing chats report their own failures.
+    if (kvGet("scout.v1:" + t.sessionId) !== null || sessionOrigin(t.sessionId).origin === "schedule") continue;
+    const rt = runtime.get(t.sessionId);
+    // Running again, or open on a device right now: no news.
+    if (rt?.inflight && !rt.inflight.done || rt?.promptQueue?.length || rt?.subscribers?.size) continue;
+    let blocked = false;
+    try { const cp = journal.enabled ? journal.lastCheckpoint(t.sessionId) : null; blocked = !!cp && cp.assistantId === t.id && !!blockedOf(cp); } catch {}
+    // Stopped on purpose is not stuck.
+    if (!blocked && ["stopped", "emergency"].includes(getAssistantTurn(t.sessionId, t.id)?.end_kind)) continue;
+    if (blocked || ["error", "interrupted", "not_started"].includes(t.status)) out.push({ id: t.id, at: t.startedAt });
+  }
+  return out;
+}
+if (phase4 && todos) {
+  scoutNotify = createScoutNotify({
+    kvGet, kvSet, log, todos: (email) => todos.list(email).todos, stuck: stuckChats,
+    send: (n) => phase4.scoutNotice(n), held: () => !!emergency?.active, tz: () => phase4.tz(),
+  });
+}
+
 // Signing the Mac's Claude account in again is the owner's business only, and
 // "owner" must be stated, never guessed: without an explicit PAIR_OWNER_EMAIL
 // (no fallback to the account of the latest chat, which any paired account
@@ -3837,6 +4144,7 @@ if (!PAIR_OWNER_EMAIL) {
 
 server.listen(PORT, HOST, () => {
   try { phase4?.start(); } catch (e) { log("error", "automations_start_failed", { err: String(e?.message || e).slice(0, 200) }); }
+  scoutNotify?.start(() => phase4?.owner());
   try { claudeLogin?.start(); } catch (e) { log("error", "claude_login_start_failed", { err: String(e?.message || e).slice(0, 200) }); }
   log("info", "bridge_listening", { host: HOST, port: PORT, version: BRIDGE_VERSION, claude: CLAUDE_BIN, cwd: CWD, warm: USE_WARM, db: process.env.DB_DIR || "~/Library/conduit-bridge" });
   try { closeTurnsLeftByPreviousProcess(); } catch (e) { log("error", "turn_sweep_failed", { err: String(e?.message || e).slice(0, 120) }); }
