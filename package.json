@@ -9,7 +9,7 @@
     "test": "node --test \"test/**/*.test.mjs\""
   },
   "dependencies": {
-    "ws": "8.22.0"
+    "ws": "8.23.0"
   },
   "optionalDependencies": {
     "qrcode": "^1.5.4"
