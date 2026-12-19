@@ -259,7 +259,7 @@ const Q = {
       AND (?1 <> 'ok' OR turn_status IS NULL OR turn_status IN ('queued', 'running'))
   `),
   assistantFor: db.prepare(`SELECT id, content, turn_status, turn_error, model FROM messages WHERE session_id = ? AND reply_to = ? ORDER BY ts ASC LIMIT 1`),
-  getAssistantTurn: db.prepare(`SELECT id, session_id, reply_to, ts, model, turn_status, turn_error, length(content) AS chars FROM messages WHERE id = ? AND session_id = ? AND role = 'assistant'`),
+  getAssistantTurn: db.prepare(`SELECT id, session_id, reply_to, ts, model, turn_status, turn_error, end_kind, length(content) AS chars FROM messages WHERE id = ? AND session_id = ? AND role = 'assistant'`),
   listMessages: db.prepare(`SELECT id, role, content, ts, reply_to, model, turn_status, turn_error FROM messages WHERE session_id = ? ORDER BY ts ASC`),
   // Turns a previous process left open. Read first (for the journal), then
   // closed in one statement each.
@@ -276,7 +276,7 @@ const Q = {
   insertAudit: db.prepare(`INSERT INTO audit_log (id, session_id, assistant_id, tool_use_id, ts, tool, summary, status, input_full) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)`),
   finishAudit: db.prepare(`UPDATE audit_log SET status = ?, output = ?, output_bytes = ?, duration_ms = ? WHERE session_id = ? AND tool_use_id IS ? AND status = 'running'`),
   getAuditStep: db.prepare(`
-    SELECT a.id, a.assistant_id, a.tool, a.summary, a.status, a.ts,
+    SELECT a.id, a.session_id, a.assistant_id, a.tool, a.summary, a.status, a.ts,
            a.input_full, a.output, a.output_bytes, a.duration_ms
     FROM audit_log a JOIN sessions s ON s.id = a.session_id
     WHERE a.id = ? AND s.user_email = ?
@@ -555,6 +555,12 @@ export function kvGet(key) {
   return Q.kvGet.get(key)?.value ?? null;
 }
 
+// Ids of every live Scout marker, whatever their age. Retired or deleted
+// markers carry another value and do not count.
+export function liveScoutIds() {
+  return db.prepare("SELECT substr(key,10) AS id FROM bridge_kv WHERE key LIKE 'scout.v1:%' AND value = '1'").all().map(r => r.id);
+}
+
 export function kvSet(key, value) {
   Q.kvSet.run(key, String(value));
 }
@@ -576,8 +582,56 @@ export function sessionOwner(sid) {
   return row ? row.user_email : null;
 }
 
-export function deleteSession(sid, email) {
-  return Q.deleteSession.run(sid, email);
+// Only publish a new binding with all three keys. Recheck durable state
+// under the writer lock so a concurrent retirement cannot be overwritten.
+export function reserveScoutSession(sid, principal, account) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const keys = ["scout.principal.v1:", "scout.owner.v1:", "scout.v1:"].map(k => k + sid);
+    const free = sessionOwner(sid) === null && kvGet("scout.discarded.v1:" + principal) === null &&
+      keys.every(k => kvGet(k) === null);
+    if (free) {
+      kvSet(keys[0], principal);
+      kvSet(keys[1], account);
+      kvSet(keys[2], "1");
+    }
+    db.exec("COMMIT");
+    return free;
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* SQLite may already have rolled back */ }
+    throw error;
+  }
+}
+
+// Commit the owner-scoped delete, cascading history deletion and ID
+// retirement together. A process exit between statements rolls back all.
+export function deleteSession(sid, email, principal, discardedKey, scoutOnly = false) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const marker = "scout.v1:" + sid;
+    const state = kvGet(marker);
+    const owner = sessionOwner(sid);
+    // A client-side Scout id may be stale or point at a normal chat.
+    // Check alongside deletion under the same immediate transaction.
+    if (scoutOnly && owner !== null && state !== "1") {
+      db.exec("COMMIT");
+      return {changes:0, empty:false, conflict:true};
+    }
+    const empty = owner === null && state === "1" && !!principal &&
+      kvGet("scout.principal.v1:" + sid) === principal;
+    const changes = owner === email ? Q.deleteSession.run(sid, email).changes : 0;
+    if (changes || empty) {
+      kvSet(marker, state === "1" ? "deleted" : "retired");
+    } else if (owner === null && state === null && discardedKey) {
+      // A discard can overtake even the first Scout access request.
+      kvSet(discardedKey, "1");
+    }
+    db.exec("COMMIT");
+    return { changes, empty };
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* SQLite may already have rolled back */ }
+    throw error;
+  }
 }
 
 export function listMessages(sid, email) {
@@ -707,7 +761,9 @@ function stepMatch(row, needle) {
  * work for a history far larger than a laptop's: past it the answer says so
  * (`truncated`) instead of quietly pretending the older chats hold nothing.
  */
-export function searchHistory(email, query, { limit = 40, maxScan = 20000 } = {}) {
+// `hidden(sessionId)` rows still use up the scan budget, so `truncated` cannot
+// depend on them, but they never match, so they never displace a visible hit.
+export function searchHistory(email, query, { limit = 40, maxScan = 20000, hidden = null } = {}) {
   const needle = String(query || "").trim().toLocaleLowerCase("de");
   const hits = [];
   const sessions = [];
@@ -715,6 +771,7 @@ export function searchHistory(email, query, { limit = 40, maxScan = 20000 } = {}
   if (needle.length < 2) return { hits, sessions, steps, scanned: 0, truncated: false };
 
   for (const r of SQ.scanSessions.all(email)) {
+    if (hidden?.(r.id)) continue;
     const title = String(r.title || "");
     const at = title.toLocaleLowerCase("de").indexOf(needle);
     if (at < 0) continue;
@@ -727,6 +784,7 @@ export function searchHistory(email, query, { limit = 40, maxScan = 20000 } = {}
   for (const r of SQ.scanMessages.iterate(email)) {
     if (scanned >= maxScan) { truncated = true; break; }
     scanned++;
+    if (hidden?.(r.session_id)) continue;
     const content = String(r.content || "");
     const lowered = content.toLocaleLowerCase("de");
     const at = lowered.indexOf(needle);
@@ -751,6 +809,7 @@ export function searchHistory(email, query, { limit = 40, maxScan = 20000 } = {}
   for (const r of SQ.scanSteps.iterate(email)) {
     if (stepScanned >= maxScan) { truncated = true; break; }
     stepScanned++;
+    if (hidden?.(r.session_id)) continue;
     const m = stepMatch(r, needle);
     if (!m) continue;
     const { snippet, marks } = buildSnippet(m.text, m.lowered, needle, m.at);
