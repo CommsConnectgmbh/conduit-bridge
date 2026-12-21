@@ -35,7 +35,7 @@ const SOURCES_ALL_FAIL = JSON.stringify({ version: 1, sources: [
   { id: "mail", title: "Unread mail", status: "error", count: null, fetchedAt: "2026-11-24T06:00:01+01:00", text: "" },
 ] });
 
-function setup({ deliverBody = null, pushImpl: pushFn = null, collectBody = `cat <<'EOF'\n${SOURCES_OK}\nEOF`, deliver = true, push = true, extra = {}, summarize, emergency = { active: false }, capacity = () => true, extraSources, builtinConfig, clock } = {}) {
+function setup({ deliverBody = null, pushImpl: pushFn = null, collectBody = `cat <<'EOF'\n${SOURCES_OK}\nEOF`, deliver = true, push = true, extra = {}, summarize, emergency = { active: false }, capacity = () => true, extraSources, builtinConfig, clock, mayDeliverLocal } = {}) {
   const dir = sandbox();
   const out = join(dir, "delivered.jsonl");
   const collect = script(dir, "collect", collectBody);
@@ -55,9 +55,7 @@ function setup({ deliverBody = null, pushImpl: pushFn = null, collectBody = `cat
     db, configPath, workDir: join(dir, "work"), emergency, now: () => time.t,
     deps: {
       knownOwners: () => [OWNER],
-      mayCloud: ({ automationId }) => loadAutomationsConfig(configPath, { knownOwners: [OWNER] }).config
-        ?.automations.some((a) => a.id === automationId && a.engine === "claude"),
-      capacity, extraSources, builtinConfig, connectionsOwner: () => OWNER,
+      capacity, extraSources, builtinConfig, mayDeliverLocal, connectionsOwner: () => OWNER,
       summarize: summarize || (async (x) => { calls.summarize.push(x); return { ok: true, sessionId: "s1", messageId: "m1", text: "Short summary.\n---\nDetails here.", usage: { in: 100, out: 20 }, durationMs: 1234 }; }),
       push: pushFn || (async (x) => { calls.push.push(x); return "sent"; }),
     },
@@ -485,6 +483,25 @@ ptest("review 5: a window that ends during an emergency stop is told after the r
   void free;
 });
 
+ptest("an owed local failure without a chat sends one push after emergency release", async () => {
+  const s = setup({ capacity: () => false, extra: { engine: "local", localModel: "invented:1b" } });
+  await s.auto.tick();
+  s.emergency.active = true;
+  s.time.t += 7 * 3600000;
+  await s.auto.tick();
+  const { id } = s.auto.status().automations[0].lastRun;
+  assert.equal(s.auto._get(id).sessionId, null);
+  assert.equal(s.auto._get(id).noticeDue, true);
+  assert.equal(s.calls.push.length, 0);
+  s.emergency.active = false;
+  await s.auto.tick();
+  await s.auto.tick();
+  assert.equal(s.auto._get(id).noticeDue, false);
+  assert.deepEqual(s.auto._get(id).delivery, { telegram: "off", push: "sent" });
+  assert.equal(s.calls.push.length, 1);
+  assert.deepEqual(s.delivered(), []);
+});
+
 ptest("review 6: a late warning does not swallow the final failure notice", async () => {
   const s = setup({ capacity: () => false });
   await s.auto.tick();
@@ -679,10 +696,11 @@ ptest("a local retry keeps its engine and model after restart and config reset",
   const attempts = [], collectors = [];
   const s = setup({
     extra: { engine: "local", localModel: "invented:1b" },
+    mayDeliverLocal: (sid, owner) => sid === "s1" && owner === OWNER,
     extraSources: async ({ run }) => { collectors.push(run.engine === "local"); return []; },
     summarize: async ({ automation, prompt }) => {
       attempts.push([automation.engine, automation.localModel, prompt.includes("09:00 Dentist")]);
-      return attempts.length === 1 ? { ok: false, errorClass: "local_unavailable" } : { ok: true, text: "Summary." };
+      return attempts.length === 1 ? { ok: false, errorClass: "local_unavailable" } : { ok: true, sessionId: "s1", text: "Summary." };
     },
   });
   await s.auto.tick();
@@ -737,8 +755,10 @@ ptest("a rejected config lets an in-flight local run finish with its pinned engi
     collected.resolve([]);
     await inFlight;
   }
-  const run = s.db.prepare("SELECT state, error_class FROM automation_runs").get();
-  assert.equal(run.state, "done", run.error_class);
-  assert.equal(run.error_class, null);
+  const { id } = s.db.prepare("SELECT id FROM automation_runs").get();
+  const run = s.auto._get(id);
+  assert.equal(run.state, "delivering");
+  assert.equal(run.errorClass, null);
+  assert.equal(run.deliveryStarted, false);
   assert.deepEqual(s.calls.summarize.map(({ automation }) => [automation.engine, automation.localModel]), [["local", "invented:1b"]]);
 });

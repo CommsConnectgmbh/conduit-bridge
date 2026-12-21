@@ -78,7 +78,6 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
       capacity: () => activeTurns() + summarizing < maxTurns,
       summarize,
       todos,
-      mayCloud: gate.mayCloud,
       mayDeliverLocal: gate.mayDeliverLocal,
       noteLocal: gate.noteLocal,
       builtinConfig: connections ? () => gate.hasLocalHistory() ? null : connections.builtinConfig(ownerEmail()) : null,
@@ -127,7 +126,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
       if (local) r = await runLocal({ ...common, model });
       else if (gate.mayCloud({ kind: "summary", automationId: automation.id, run: cloudRun, sid })) {
         r = await runIsolatedClaude({ ...common, bin: claudeBin, cwd, model: claudeModel });
-      } else r = { ok: false, errorClass: "engine_unconfirmed" };
+      } else r = { ok: false, errorClass: "summarize_failed" };
     } finally { summarizing--; }
     // The to-do block goes to the list, not into the chat (3.8.0).
     const split = splitTodos(r.text || "");

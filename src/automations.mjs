@@ -318,11 +318,12 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
   }
 
   async function deliver(a, r, { header, summary, fullText, checkEligibility = false }) {
-    if (stopped() || (checkEligibility && !mayResumeDelivery(r))) {
+    if (stopped()) {
       r.delivery = { telegram: a.deliver ? "held" : "off", push: a.push ? "held" : "off" };
       save(r);
-      return;
+      return true;
     }
+    if (checkEligibility && !mayResumeDelivery(r)) return false;
     const payload = deliveryPayload({ automation: a, run: r, header, summary, fullText, appHint: "Details in Conduit", todos: todoCounts() });
     r.delivery = { telegram: a.deliver ? "pending" : "off", push: a.push ? "pending" : "off" };
     r.deliveryStarted = true;
@@ -359,6 +360,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
       }
       save(r);
     }
+    return true;
   }
 
   async function notifyFailure(a, r, cls) {
@@ -384,7 +386,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
     r.deliveryStarted = true;
     save(r);
     const summary = FAILURE_SUMMARY[cls] || FAILURE_SUMMARY.summarize_failed;
-    await deliver(a, r, { header: r.header ? renderHeader(r.header.sources) : "", summary, fullText: null });
+    await deliver(a, r, { header: r.engine !== "local" && r.header ? renderHeader(r.header.sources) : "", summary, fullText: null });
   }
 
   /** Not counted as an attempt; try again shortly. */
@@ -434,8 +436,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
       if (stopped()) { defer(r, "emergency"); return "emergency"; }
       // Retries keep the engine and model recorded when the run was created.
       if ((r.engine !== "local" && r.engine !== "claude") ||
-          (r.engine === "claude" && (a.engine === "local" ||
-            !deps.mayCloud?.({ kind: "summary", automationId: a.id, run: cloudRun })))) {
+          (r.engine === "claude" && a.engine === "local")) {
         await fail(a, r, "engine_unconfirmed"); return "failed";
       }
       const disabled = disabledEngine(r);
@@ -493,7 +494,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
       // earlier); same write as the state, so a crash here resumes it.
       r.deliveryStarted = false;
       save(r);
-      await deliver(a, r, { header: renderHeader(sources), summary: r.summary, fullText: s.text, checkEligibility: r.engine === "local" });
+      if (!await deliver(a, r, { header: renderHeader(sources), summary: r.summary, fullText: s.text, checkEligibility: r.engine === "local" })) return "delivering";
       r.state = "done";
       r.endedAt = now();
       save(r);
@@ -525,17 +526,17 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
         if (!a || !tryLock(a.id, row.id)) continue;
         try {
           const r = rowToRun(row);
-          if (!mayResumeDelivery(r)) continue;
           if (pastWindow(a, r)) {
             // Same rule as a run that finishes late: kept, not sent.
             r.state = "done"; r.errorClass = "expired"; r.endedAt = r.endedAt ?? now();
             r.delivery = { telegram: "off", push: "off" };
             save(r);
-          } else {
+          } else if (mayResumeDelivery(r)) {
             const fullText = a.deliverFull && deps.fullText ? await deps.fullText(r) : null;
             if (!mayResumeDelivery(r)) continue;
-            await deliver(a, r, { header: r.header ? renderHeader(r.header.sources) : "", summary: r.summary || "", fullText, checkEligibility: true });
-            r.state = "done"; r.endedAt = r.endedAt ?? now(); save(r);
+            if (await deliver(a, r, { header: r.header ? renderHeader(r.header.sources) : "", summary: r.summary || "", fullText, checkEligibility: true })) {
+              r.state = "done"; r.endedAt = r.endedAt ?? now(); save(r);
+            }
           }
         } finally { Q.unlock.run(a.id, row.id); }
       }
@@ -548,7 +549,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
         if (!a || !tryLock(a.id, row.id)) continue;
         try {
           const r = rowToRun(row);
-          if (r.engine !== "local" || mayResumeDelivery(r)) await notifyFailure(a, r, r.errorClass || "summarize_failed");
+          await notifyFailure(a, r, r.errorClass || "summarize_failed");
         } finally { Q.unlock.run(a.id, row.id); }
       }
     }
@@ -595,7 +596,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
       }
       if (!r) continue;
       r = get(r.id);
-      if (FINAL.has(r.state)) continue;
+      if (FINAL.has(r.state) || r.state === "delivering") continue;
       // Late notice once, never during an emergency stop.
       if (t - r.slotAt > LATE_AFTER_MS && !r.lateSent && !r.noticeSent && !stopped() && tryLock(a.id, r.id)) {
         try { await notifyFailure(a, r, "late"); } finally { Q.unlock.run(a.id, r.id); }

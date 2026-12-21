@@ -5,6 +5,7 @@ import { chmodSync, existsSync, readFileSync, mkdtempSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createConnections } from "../src/connections.mjs";
+import { MAX_ATTEMPTS } from "../src/automations.mjs";
 
 test("the app's scheduled Claude pipeline requires a device without local briefing history", { skip: process.platform === "win32" }, async (t) => {
   const owner = "owner@example.test";
@@ -214,7 +215,30 @@ echo '{"loggedIn":false}'
     db.exec("DELETE FROM automation_runs");
   });
 
-  await t.test("a local edit without reload blocks manual, scheduled and retry runs", async () => {
+  await t.test("invalid JSON at the slot retries and sends the final Claude failure notice", async () => {
+    const deliver = join(dir, "failure-deliver");
+    const delivered = join(dir, "failure-delivered");
+    writeFileSync(deliver, `#!/bin/sh\ncat > "${delivered}"\n`, { mode: 0o700 });
+    put(config({ deliver: [deliver] }));
+    make().reload();
+    put("{ broken");
+    const advanceRetry = db.prepare("UPDATE automation_runs SET next_attempt_at = 0 WHERE id = ?");
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      await phase.automations.tick();
+      const run = phase.automations.status().automations[0].lastRun;
+      assert.equal(run.errorClass, "summarize_failed");
+      assert.equal(run.attempts, attempt);
+      assert.equal(run.state, attempt < MAX_ATTEMPTS ? "claimed" : "failed");
+      assert.equal(existsSync(modelMarker), false);
+      assert.equal(existsSync(connectorMarker), false);
+      assert.equal(existsSync(delivered), attempt === MAX_ATTEMPTS);
+      advanceRetry.run(run.id);
+    }
+    assert.equal(JSON.parse(readFileSync(delivered, "utf8")).errorClass, "summarize_failed");
+    db.exec("DELETE FROM automation_runs");
+  });
+
+  await t.test("a local edit without reload blocks Claude in manual, scheduled and retry runs", async () => {
     put(config());
     make().reload();
     put(config(local));
@@ -223,13 +247,14 @@ echo '{"loggedIn":false}'
       VALUES ('retry', 'briefing', 'manual', 'UTC', 'claimed', 1, ?, ?, 'claude')`);
     const manual = phase.automations.runNow("briefing");
     assert.equal(manual.ok, true);
-    for (let i = 0; i < 100 && phase.automations.activeCount(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-    await new Promise(setImmediate);
+    for (let i = 0; i < 100 && !phase.automations._get(manual.runId).errorClass; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     retry.run(Date.now() - 10_000, Date.now() - 3_600_000);
     await phase.automations.tick();
     const scheduled = db.prepare("SELECT id FROM automation_runs WHERE kind = 'schedule' AND state <> 'skipped'").get();
     for (const id of [manual.runId, "retry", scheduled.id]) {
-      assert.equal(phase.automations._get(id).errorClass, "engine_unconfirmed", id);
+      assert.equal(phase.automations._get(id).errorClass, "summarize_failed", id);
     }
     assert.equal(existsSync(modelMarker), false);
     assert.equal(existsSync(connectorMarker), false);
@@ -258,7 +283,7 @@ echo '{"version":1,"sources":[{"id":"test","title":"Fictional","status":"ok","co
     }
     assert.equal(existsSync(connectorMarker), false);
     assert.equal(existsSync(modelMarker), false);
-    assert.equal(phase.automations.status().automations[0].lastRun.errorClass, "engine_unconfirmed");
+    assert.equal(phase.automations.status().automations[0].lastRun.errorClass, "summarize_failed");
     db.exec("DELETE FROM automation_runs");
   });
 
@@ -283,7 +308,7 @@ echo '{"loggedIn":true}'
     }
     assert.equal(existsSync(modelMarker), false);
   });
-  await t.test("first local delivery is held after reloading the file for another owner", async () => {
+  await t.test("first local delivery waits for the original owner after a foreign reload", async () => {
     const otherOwner = "other@example.test";
     const deliver = join(dir, "first-deliver");
     const delivered = join(dir, "first-delivered");
@@ -302,11 +327,21 @@ echo '{"loggedIn":true}'
     await p.automations.tick();
     const run = p.automations.status().automations[0].lastRun;
     assert.equal(p.owner(), otherOwner);
-    assert.equal(run.state, "done");
+    assert.equal(run.state, "delivering");
     assert.equal(run.summary, "Fictional summary.");
     assert.equal(db.prepare("SELECT user_email FROM sessions WHERE id = ?").get(run.sessionId).user_email, owner);
-    assert.deepEqual(run.delivery, { telegram: "held", push: "off" });
+    assert.equal(p.automations._get(run.id).deliveryStarted, false);
     assert.equal(existsSync(delivered), false);
+    db.prepare("UPDATE automation_runs SET slot_at = slot_at - ? WHERE id = ?").run(3 * 3_600_000, run.id);
+    await p.automations.tick();
+    assert.equal(p.automations._get(run.id).state, "delivering");
+    assert.equal(p.automations._get(run.id).deliveryStarted, false);
+    assert.equal(existsSync(delivered), false);
+    put(config(localConfig));
+    p.reload();
+    await p.automations.tick();
+    assert.equal(p.automations._get(run.id).state, "done");
+    assert.equal(JSON.parse(readFileSync(delivered, "utf8")).summary, run.summary);
     db.exec("DELETE FROM automation_runs");
   });
   await t.test("local redelivery and restart delivery require the current chat owner", async () => {
@@ -321,6 +356,7 @@ cat >> "${delivered}"
       VALUES (?, 'briefing', 'manual', 'UTC', ?, ?, 'local', 'local-chat', 'Fictional')`);
     insert.run("resend", "done", Date.now());
     insert.run("resume", "delivering", Date.now());
+    insert.run("expired", "delivering", Date.now() - 13 * 3_600_000);
     const original = config({ ...local, deliver: [deliver], schedule: { ...entry.schedule, time: new Date(Date.now() - 13 * 3_600_000).toISOString().slice(11, 16) } });
     put(original);
     const p = make();
@@ -330,6 +366,8 @@ cat >> "${delivered}"
     assert.deepEqual(p.automations.redeliver("resend"), { ok: false, error: "not_deliverable" });
     await p.automations.tick();
     assert.equal(p.automations._get("resume").state, "delivering");
+    assert.equal(p.automations._get("expired").state, "done");
+    assert.equal(p.automations._get("expired").errorClass, "expired");
     assert.equal(existsSync(delivered), false);
     put(original);
     await p.automations.tick();

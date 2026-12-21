@@ -226,7 +226,7 @@ Updates never start while a turn is running.
 
 On upgrade from 3.10.5, open runs without a stored engine end as `engine_unconfirmed`. Use **Create now** to start a fresh run with the current configuration. Pending channels of an interrupted delivery are marked `unknown` if sending had already started.
 
-Follow-ups require a briefing chat with a saved Claude answer and no local answer or local session engine. If an existing `automations.json` cannot be validated, the bridge refuses follow-ups.
+Follow-ups require a briefing chat with a saved Claude answer and no local answer or local session engine. The bridge refuses follow-ups if an existing `automations.json` cannot be validated or if the corresponding automation has been removed or renamed in the file.
 
 To stop distribution, revert the release package and its signature together in the app repository. Installed bridges do not downgrade. Ship the correction as a signed higher version and keep the added database columns and local history marker. Only the exact value `0` for `CONDUIT_LOCAL_BRIEFING` disables local briefing after restarting the bridge service. Local and unconfirmed runs stay blocked while the setting is off. An explicit setting permanently blocks the built-in Claude briefing on this bridge. Keep the database in place.
 

@@ -3717,7 +3717,7 @@ function handleScheduleFollowUp(rt, sid, email, msg, send) {
   if (!phase4?.mayCloud({ kind: "followup", automationId: sessionOrigin(sid).automationId, sid })) {
     if (sess.engine === "local" || lastLocalModel(sid) !== null) return reject("Rückfragen zu lokal gebundenen Briefing-Chats sind deaktiviert.");
     if (!hasClaudeScheduleTurn(sid)) return reject("Rückfrage abgelehnt: In diesem Briefing-Chat ist keine Claude-Antwort gespeichert.");
-    return reject("Rückfrage abgelehnt: Die Briefing-Konfiguration konnte nicht geprüft werden.");
+    return reject("Rückfrage abgelehnt: Die aktuelle Briefing-Konfiguration erlaubt keine Claude-Rückfrage für diese Automation.");
   }
   const model = process.env.CLAUDE_MODEL || null;
   const userMsgId = msg.userMessageId || cryptoRandom();
