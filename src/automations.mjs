@@ -350,7 +350,12 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
   }
 
   async function notifyFailure(a, r, cls) {
-    if (disabledEngine(r)) return;
+    // Nothing can be told for a run whose engine is switched off; drop the debt,
+    // or the sweep picks the row up again on every tick.
+    if (disabledEngine(r)) {
+      if (r.noticeDue) { r.noticeDue = false; save(r); }
+      return;
+    }
     // A failed or late local run has no confirmed briefing to give to the
     // external command. The app can still receive a status notification.
     if (r.engine === "local") a = { ...a, deliver: null };

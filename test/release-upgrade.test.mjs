@@ -204,6 +204,7 @@ assert.equal(app.followUp("old-unknown", "manual-wait").engine, null);
 assert.equal(app.followUp("old-claude", "manual-wait").engine, "claude");
 const local = await wait("local-pending");
 assert.equal(local.error_class, "local_disabled");
+assert.equal(local.notice_due, 0, "no notice stays owed for a switched-off engine");
 assert.equal(local.local_model, "synthetic:1b");
 assert.equal(local.session_id, "bound-local");
 assert.equal((await wait("unknown-pending")).error_class, "engine_unconfirmed");
