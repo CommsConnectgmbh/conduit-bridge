@@ -1,6 +1,6 @@
 # Conduit bridge for company IT
 
-This document is for administrators who run the Conduit bridge on company computers. It covers configuration, network connections, local data, engines on company accounts, agent permissions, updates and removal. Statements refer to bridge 3.0.4 and the installers `install.sh` and `install.ps1` served by app.tryconduit.de.
+This document covers configuration, network connections, local data, engines, agent permissions, updates and removal for Bridge 3.12.0. The installer instructions refer to `install.sh` and `install.ps1` served by app.tryconduit.de.
 
 The bridge runs as the signed-in user, not as a system service. Everything it does, and everything the AI agents it starts do, happens with that user's rights.
 
@@ -142,7 +142,7 @@ The app's conversation mode sends `spoken: true` with the prompt. The bridge the
 
 ## Automations (scheduled briefings)
 
-macOS and Linux only (on Windows the feature reports `unsupported_platform`). Off unless `automations.json` exists in the bridge's data folder (`DB_DIR`, by default `~/Library/conduit-bridge`). An automation runs at a local time on chosen weekdays and has three stages:
+macOS and Linux only (on Windows the feature reports `unsupported_platform`). Configure an automation in `automations.json` in the bridge's data folder (`DB_DIR`, by default `~/Library/conduit-bridge`), or enable the built-in briefing in the app. The built-in briefing is used only when the file is absent. An unreadable or invalid file, including a symbolic link whose target is missing, blocks that fallback. An automation runs at a local time on chosen weekdays and has three stages:
 
 1. **collect**: your command fetches data. No model is involved. It prints JSON in format version 1: `{"version":1,"sources":[{"id","title","status":"ok|error|truncated","count","newCount","fetchedAt","text"}]}`. The bridge builds the fact header from this itself, so an unreachable source is reported as unavailable and never as "nothing new". A source may also list to-dos: `"tasks":[{"ref","text","url"}]` (at most 50 are taken; `ref` is a stable key, `url` must be https). See "To-dos" below.
 2. **summarize**: Claude writes the briefing in the *scheduled profile*. That means no tool at all (not even Read), no MCP server, no user or project settings and therefore no hooks or plugins from them, no slash commands, and no session to resume. The prompt arrives on stdin. If the CLI's first event shows anything it could act with, the run is stopped (`profile_mismatch`). Every message in a chat created this way runs in the same profile, whatever engine or mode the client asks for.
@@ -160,13 +160,16 @@ Rules for the file:
 { "id": "briefing", "title": "Morning briefing", "engine": "local", "localModel": "gemma4:12b", "schedule": { "time": "07:00", "days": [1, 2, 3, 4, 5] }, "prompt": "…", "collect": ["/Users/me/.local/bin/briefing-collect"] }
 ```
 
-- The bridge sends the collected text directly to `http://127.0.0.1:11434` and ignores `OLLAMA_HOST` and proxy settings. Redirects and responses with cloud model metadata are rejected. Before sending the text, the bridge checks that Ollama reports the model is stored on this machine.
-- Each run records its engine and local model. Retries of a local run keep that model even if the configuration changes. Pending runs from older versions with an unknown engine fail before collection. Input that exceeds the model’s context and answers that exceed the output limit both fail the run.
+- The bridge sends text directly to `http://127.0.0.1:11434` and ignores `OLLAMA_HOST` and proxy settings. The process listening on that port is part of the trust boundary. Make sure a trusted Ollama service owns the port.
+- Set `{"disable_ollama_cloud": true}` in `~/.ollama/server.json` for the user running Ollama and restart the Ollama service. Before every generation request, including retries and follow-ups, the bridge checks that the model is stored locally and that `GET /api/status` returns `cloud.disabled: true`. If the service cannot confirm both checks, the bridge sends no text and reports `local_unavailable`. See the [Ollama Local FAQ](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features).
+- Each run records its engine and local model. Retries of a local run keep that model even if the configuration changes. The model must report its context length in `/api/show` and support the requested window. The bridge reserves space for the prompt format and answer and rejects input outside that budget, including chat history. An answer that reaches the output limit fails the run.
 - The claude.ai connectors (Gmail, Outlook mail, Outlook calendar under "Connections") are read by a Claude process. A local briefing does not read them and lists them as unavailable. Fetch such sources in your `collect` command, or switch the connection off. The "Check" button of such a connection still reads it through Claude.
-- A chat created by a local run keeps its local model, even if the run never wrote an answer. Setting an automation to `local` also makes its existing chats local. These chats stay local after configuration changes or removal. If the configuration file is broken, other briefing chats refuse follow-ups. A legacy chat with neither a known local model nor a recorded Claude turn also refuses follow-ups. A chat that exceeds the local model’s context is refused.
+- A chat created by a local run keeps its local model, even if the run never wrote an answer. Setting an automation to `local` also binds existing chats of that automation for the same owner. These chats stay local after configuration changes, removal or a change of account.
 - A bridge that does not know these two fields refuses the whole file, so update the bridge first.
 
-Your `deliver` command must send plain text without link previews. The briefing contains other people's text, and a preview would fetch a link from it.
+Your `deliver` command can send the summary off this machine. Use plain text without link previews. The briefing contains other people's text, and a preview would fetch a link from it.
+
+To check a particular Ollama version and installed model with invented text, run `node scripts/check-local-limits.mjs MODEL` from the bridge source checkout. The command checks that an over-limit prompt is rejected and that the answer to a large prompt contains the marker from its first line.
 
 Each automation runs at most once per local date (the IANA `tz`; a time that does not exist on a DST day runs at the first valid minute). It is retried up to 3 times, 10 minutes apart, inside its window (`windowHours`, default 6). It is marked late after 2 hours, with one notice. The emergency stop kills every stage and nothing is delivered. After a restart, a run that was delivering is marked `unknown` instead of being sent again. The bridge does not wake a sleeping Mac. If you need that, use `pmset repeat wakeorpoweron`. The app shows late runs.
 
@@ -202,7 +205,7 @@ The owner can sign in again from the app: `POST /api/claude-login/start` runs `c
 
 ## Updates
 
-The bridge checks for a new release every 6 hours (`CONDUIT_SELFUPDATE_INTERVAL_MS`) while idle, downloads it, verifies its Ed25519 signature against the key compiled into the bridge, installs dependencies only from the signed lockfile without install scripts, and restarts under the service manager. A failed install rolls back. There is no setting to accept unsigned packages.
+With automatic updates enabled, the bridge checks for a new release every 6 hours (`CONDUIT_SELFUPDATE_INTERVAL_MS`) while idle and applies it subject to the version pin and update window. It verifies the Ed25519 signature against the key compiled into the bridge and installs dependencies only from the signed lockfile, without install scripts. Automatic restart requires a compatible service manager configuration. A failed install rolls back. There is no setting to accept unsigned packages.
 
 | Variable | Effect | Default |
 |---|---|---|
@@ -217,6 +220,14 @@ The bridge checks for a new release every 6 hours (`CONDUIT_SELFUPDATE_INTERVAL_
 An unreadable pin or window, or an unknown `CONDUIT_SELFUPDATE` value, switches to reporting and logs `config_invalid`. An update is never installed because of a typo.
 
 Updates never start while a turn is running.
+
+### Upgrade to 3.12.0 and recovery
+
+On upgrade from 3.10.4, waiting or interrupted runs that need to collect again and have no stored engine fail visibly. Use **Create now** to start a fresh run with the current configuration. A delivery that already began is recovered with its pending channels marked `unknown`.
+
+These rules also apply when no local model is configured. An existing unreadable or invalid `automations.json` blocks the app's built-in briefing and follow-ups in briefing chats without a local binding. A legacy briefing chat without a local binding and without a saved Claude answer refuses follow-ups.
+
+To stop distribution, revert the release package and its signature together in the app repository. Installed bridges do not downgrade. Ship the correction as a signed higher version and keep the added database columns and local bindings. Set `CONDUIT_LOCAL_BRIEFING=0` in the bridge service configuration and restart to disable local briefing. Local and unconfirmed runs and follow-ups stay blocked while the setting is off. Keep the database and bindings in place.
 
 ## Retention and logs
 

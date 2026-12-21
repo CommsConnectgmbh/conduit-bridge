@@ -14,7 +14,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   appendAssistant, createScheduleSession, listMessages, insertAssistantPlaceholder, insertUserMessage, kvGet, kvSet, lastLocalModel, setMessageStatus,
   hasClaudeScheduleTurn, pinScheduleChat, pinScheduleChats, scheduleLocalModel, setTurnEnd, setTurnOrigin, savePushSubscription, deletePushSubscription, deletePushEndpoint, pushSubscriptionsForDevice,
-  pushSubscriptionsForOwner, recordPushResult, turnsBetween, turnMetaSince,
+  pushSubscriptionsForOwner, recordPushResult, sessionOwner, turnsBetween, turnMetaSince,
 } from "./db.mjs";
 import { createAutomations } from "./automations.mjs";
 import { runIsolatedClaude } from "./isolated-claude.mjs";
@@ -58,7 +58,7 @@ export function resolveVapid({ envKey, dbDir }) {
   return { keys, reason: null };
 }
 
-export function createPhase4({ dbDir, db, emergency, journal = null, log, claudeBin, claudeModel, knownOwners, activeTurns, maxTurns, vapidEnvKey, todos = null, connections = null, ownerEmail = () => null, send = sendPush, runLocal = runIsolatedLocal }) {
+export function createPhase4({ dbDir, db, emergency, journal = null, log, claudeBin, claudeModel, knownOwners, activeTurns, maxTurns, vapidEnvKey, todos = null, connections = null, ownerEmail = () => null, send = sendPush, runLocal = runIsolatedLocal, localEnabled = process.env.CONDUIT_LOCAL_BRIEFING !== "0" }) {
   let summarizing = 0;
   const testPushes = new Set(); // AbortControllers of /api/push/test sends
   const alertRuns = new Set();  // runCommand handles of alert deliveries
@@ -66,7 +66,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
   const lastPushTest = new Map();
 
   const automations = createAutomations({
-    db, emergency, log,
+    db, emergency, log, localEnabled,
     configPath: join(dbDir, "automations.json"),
     workDir: join(dbDir, "automations-work"),
     deps: {
@@ -94,29 +94,39 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
   // still the config that run started with (automations.mjs _config).
   function config() { return automations._config(); }
 
-  const localKey = (id) => "automation.local:" + id;
+  const localKey = (owner, id) => "automation.local.owner:" + JSON.stringify([owner, id]);
   /** Save the local choice in each chat before replacing a remembered config. */
   function noteEngines() {
     const st = automations.status();
     if (!st.enabled || st.source !== "file") return;
-    for (const a of config().automations) {
-      const previous = kvGet(localKey(a.id));
+    const { owner, automations: entries } = config();
+    for (const a of entries) {
+      const key = localKey(owner, a.id);
+      const previous = kvGet(key);
       const model = a.engine === "local" ? a.localModel : "";
-      if (previous || model) pinScheduleChats(a.id, previous || model);
-      if (previous || model) kvSet(localKey(a.id), model);
+      if (previous || model) {
+        pinScheduleChats(owner, a.id, previous || model);
+        kvSet(key, model);
+      }
     }
   }
   /** Engine for a question in a chat of this automation (schedule-engine.mjs). */
   function followUp(sid, automationId) {
+    const owner = sessionOwner(sid);
+    if (!owner) return { engine: null, reason: "config" };
     const st = automations.status();
+    const cfg = st.source === "file" ? config() : null;
     const choice = followUpEngine({
       pinned: scheduleLocalModel(sid),
       localUsed: lastLocalModel(sid),
-      automation: st.source === "file" ? config()?.automations.find((a) => a.id === automationId) || null : null,
-      remembered: kvGet(localKey(automationId)) || null,
+      automation: cfg?.owner === owner ? cfg.automations.find((a) => a.id === automationId) || null : null,
+      remembered: kvGet(localKey(owner, automationId)) || null,
       rejected: !st.enabled && st.reason !== "not_configured",
     });
-    if (choice.engine === "local") pinScheduleChat(sid, choice.model);
+    if (choice.engine === "local") {
+      pinScheduleChat(sid, choice.model);
+      if (!localEnabled) return { engine: null, reason: "local_disabled" };
+    }
     // An old chat can have been created just before a crash, without a model
     // recorded anywhere. Allow Claude only with evidence of a Claude turn.
     if (choice.engine === "claude" && !hasClaudeScheduleTurn(sid)) return { engine: null, reason: "config" };

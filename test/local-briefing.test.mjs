@@ -6,12 +6,28 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runIsolatedLocal } from "../src/isolated-local.mjs";
 
 const POSIX = process.platform !== "win32";
 const ME = "owner@example.com";
+const OTHER = "other@example.com";
 let dir, dbm, createPhase4, p4, marker;
-const asked = [], runs = [];
-let answer;
+const asked = [], runs = [], requests = [];
+let cloudStatus = { cloud: { disabled: true } };
+
+async function fakeOllama(url, { method, body }) {
+  const { pathname } = new URL(url);
+  requests.push({ method, pathname, body });
+  if (pathname === "/api/show") return Response.json({
+    details: { parameter_size: "1B" }, capabilities: ["completion"],
+    model_info: { "general.architecture": "invented", "invented.context_length": 131072 },
+  });
+  if (pathname === "/api/status") return Response.json(cloudStatus);
+  assert.equal(pathname, "/api/chat");
+  return new Response(JSON.stringify({
+    message: { content: "Kurz.\n---\nLang." }, done: true, done_reason: "stop", prompt_eval_count: 600, eval_count: 8,
+  }) + "\n");
+}
 
 before(async () => {
   if (!POSIX) return;
@@ -25,13 +41,18 @@ before(async () => {
     automations: [{ id: "briefing", title: "Briefing", schedule: { time: "03:00", days: [(new Date().getUTCDay() + 3) % 7 + 1] }, prompt: "x", collect: [join(dir, "collect")], engine: "local", localModel: "gemma4:12b" }] }), { mode: 0o600 });
   dbm = await import("../src/db.mjs");
   ({ createPhase4 } = await import("../src/phase4.mjs"));
-  p4 = createPhase4({ dbDir: dir, db: dbm.db, emergency: { active: false }, log: () => {}, claudeBin: join(dir, "claude.mjs"), claudeModel: "opus",
-    knownOwners: () => [ME], activeTurns: () => 0, maxTurns: 1, vapidEnvKey: null, ownerEmail: () => ME,
-    connections: { builtinConfig: () => null, extraSources: async (o) => { asked.push(o.localOnly); return []; } },
-    runLocal: async (o) => { runs.push(o); return answer; } });
-  p4.start();
+  p4 = startPhase4();
 });
-after(() => { p4?.automations.stopAll(); if (dir) rmSync(dir, { recursive: true, force: true }); });
+
+function startPhase4(owner = ME, localEnabled = true) {
+  const phase = createPhase4({ dbDir: dir, db: dbm.db, emergency: { active: false }, log: () => {}, claudeBin: join(dir, "claude.mjs"), claudeModel: "opus",
+    knownOwners: () => [owner], activeTurns: () => 0, maxTurns: 1, vapidEnvKey: null, ownerEmail: () => owner, localEnabled,
+    connections: { builtinConfig: () => null, extraSources: async (o) => { asked.push(o.localOnly); return []; } },
+    runLocal: (o) => { runs.push(o); return runIsolatedLocal({ ...o, fetchFn: fakeOllama }); } });
+  phase.start();
+  return phase;
+}
+after(() => { p4?.automations.killAllNow(); if (dir) rmSync(dir, { recursive: true, force: true }); });
 
 async function runOnce() {
   const n = runs.length;
@@ -46,7 +67,6 @@ async function runOnce() {
 }
 
 test("a local briefing: text to the local model, recorded as local, connectors told to stay out", { skip: !POSIX }, async () => {
-  answer = { ok: true, text: "Kurz.\n---\nLang.", truncated: false, usage: { in: 1, out: 1 }, durationMs: 1, errorClass: null, problems: [] };
   const row = await runOnce();
   assert.equal(row.state, "done");
   assert.equal(dbm.scheduleLocalModel(row.session_id), "gemma4:12b");
@@ -58,18 +78,25 @@ test("a local briefing: text to the local model, recorded as local, connectors t
   assert.equal(dbm.lastLocalModel(row.session_id), "gemma4:12b");
   assert.equal(dbm.lastLocalModel("unknown"), null);
   assert.deepEqual(p4.followUp(row.session_id, "briefing"), { engine: "local", model: "gemma4:12b" });
+  assert.deepEqual(requests.map(({ method, pathname }) => [method, pathname]),
+    [["POST", "/api/show"], ["GET", "/api/status"], ["POST", "/api/chat"]]);
   assert.equal(existsSync(marker), false, "Claude was not started");
 });
 
-test("a failed local run fails; Claude does not step in", { skip: !POSIX }, async () => {
-  dbm.db.prepare("UPDATE automation_runs SET created_at = created_at - 3600000").run();
-  answer = { ok: false, text: "", truncated: false, usage: null, durationMs: 1, errorClass: "local_unavailable", problems: ["unreachable"] };
-  const row = await runOnce();
-  assert.equal(row.error_class, "local_unavailable");
-  const m = dbm.db.prepare("SELECT engine, content, turn_status, turn_error FROM messages WHERE id = ?").get(row.msg_id);
-  assert.equal(m.engine, "local"); assert.equal(m.content, ""); assert.equal(m.turn_status, "error");
-  assert.match(m.turn_error, /local AI model/);
-  assert.equal(existsSync(marker), false, "Claude was not started");
+test("briefings with active or unknown Ollama cloud lock fail without sending text", { skip: !POSIX }, async () => {
+  for (const status of [{ cloud: { disabled: false } }, {}]) {
+    dbm.db.prepare("UPDATE automation_runs SET created_at = created_at - 3600000").run();
+    cloudStatus = status;
+    const first = requests.length;
+    const row = await runOnce();
+    assert.equal(row.error_class, "local_unavailable");
+    const m = dbm.db.prepare("SELECT engine, content, turn_status, turn_error FROM messages WHERE id = ?").get(row.msg_id);
+    assert.equal(m.engine, "local"); assert.equal(m.content, ""); assert.equal(m.turn_status, "error");
+    assert.match(m.turn_error, /cloud processing is disabled/);
+    assert.deepEqual(requests.slice(first).map(({ method, pathname }) => [method, pathname]),
+      [["POST", "/api/show"], ["GET", "/api/status"]]);
+    assert.equal(existsSync(marker), false, "Claude was not started");
+  }
 });
 
 test("old chats without assistant messages stay local after config changes", { skip: !POSIX }, () => {
@@ -89,6 +116,12 @@ test("old chats without assistant messages stay local after config changes", { s
 
   const { engine: _e, localModel: _m, ...claude } = good.automations[0];
   set(JSON.stringify({ ...good, automations: [claude] }));
+  dbm.createScheduleSession("legacy-without-answer", ME, "Old briefing", id);
+  dbm.insertUserMessage("legacy-without-answer", "unanswered-user", "Erfundener Termin");
+  assert.deepEqual(p4.followUp("legacy-without-answer", id), { engine: null, reason: "config" });
+  dbm.insertAssistantPlaceholder("legacy-without-answer", "empty-answer", "unanswered-user", "test-claude", "interrupted", "claude");
+  dbm.setTurnOrigin("legacy-without-answer", "empty-answer", "schedule", "scheduled");
+  assert.deepEqual(p4.followUp("legacy-without-answer", id), { engine: null, reason: "config" });
   assert.deepEqual(p4.followUp(legacy, id), local);
   assert.deepEqual(p4.followUp(current, id), { engine: "local", model: "new-test:1b" });
 
@@ -101,4 +134,61 @@ test("old chats without assistant messages stay local after config changes", { s
   rmSync(file); p4.reload();
   assert.deepEqual(p4.followUp(legacy, id), local);
   assert.deepEqual(p4.followUp(current, id), { engine: "local", model: "new-test:1b" });
+});
+
+test("the same automation ID in two accounts keeps separate bindings across removal and restart", { skip: !POSIX }, () => {
+  const file = join(dir, "automations.json");
+  const id = "shared-id";
+  const modelA = "test-a:1b";
+  const modelB = "test-b:1b";
+  const configure = (owner, model) => {
+    writeFileSync(file, JSON.stringify({
+      version: 1, owner, tz: "UTC",
+      automations: [{
+        id, title: "Test", schedule: { time: "03:00", days: [(new Date().getUTCDay() + 3) % 7 + 1] },
+        prompt: "Invented", collect: [join(dir, "collect")], engine: "local", localModel: model,
+      }],
+    }), { mode: 0o600 });
+  };
+  const restart = (owner) => {
+    p4.automations.killAllNow();
+    p4 = startPhase4(owner);
+  };
+
+  dbm.createScheduleSession("old-a", ME, "Old A", id);
+  dbm.createScheduleSession("old-b", OTHER, "Old B", id);
+  configure(ME, modelA);
+  restart(ME);
+  assert.equal(dbm.scheduleLocalModel("old-a"), modelA);
+  assert.equal(dbm.scheduleLocalModel("old-b"), null);
+  assert.deepEqual(p4.followUp("old-b", id), { engine: null, reason: "config" });
+
+  configure(OTHER, modelB);
+  restart(OTHER);
+  assert.equal(dbm.scheduleLocalModel("old-b"), modelB);
+  dbm.createScheduleSession("late-a", ME, "Late A", id);
+  assert.deepEqual(p4.followUp("late-a", id), { engine: "local", model: modelA });
+  assert.deepEqual(p4.followUp("old-a", id), { engine: "local", model: modelA });
+
+  rmSync(file);
+  p4.reload();
+  assert.deepEqual(p4.followUp("old-b", id), { engine: "local", model: modelB });
+  restart(OTHER);
+  dbm.createScheduleSession("removed-a", ME, "Removed A", id);
+  dbm.createScheduleSession("removed-b", OTHER, "Removed B", id);
+  assert.deepEqual(p4.followUp("removed-a", id), { engine: "local", model: modelA });
+  assert.deepEqual(p4.followUp("removed-b", id), { engine: "local", model: modelB });
+  assert.deepEqual(p4.followUp("old-b", id), { engine: "local", model: modelB });
+  assert.equal(existsSync(marker), false);
+});
+
+test("switching local briefing off keeps the chat binding and refuses questions", { skip: !POSIX }, () => {
+  p4.automations.killAllNow();
+  p4 = startPhase4(ME, false);
+  dbm.createScheduleSession("disabled-local-chat", ME, "Old local", "removed", "local", "test-local:1b");
+  dbm.createScheduleSession("unclassified-chat", ME, "Unknown engine", "removed");
+  assert.deepEqual(p4.followUp("disabled-local-chat", "removed"), { engine: null, reason: "local_disabled" });
+  assert.deepEqual(p4.followUp("unclassified-chat", "removed"), { engine: null, reason: "config" });
+  assert.equal(dbm.scheduleLocalModel("disabled-local-chat"), "test-local:1b");
+  assert.equal(existsSync(marker), false);
 });

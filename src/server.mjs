@@ -3711,6 +3711,7 @@ function handleScheduleFollowUp(rt, sid, email, msg, send) {
   // Without phase 4 nobody knows what the automation is set to: refuse.
   const choice = phase4?.followUp(sid, sessionOrigin(sid).automationId) || { engine: null, reason: "config" };
   if (!choice.engine) {
+    if (choice.reason === "local_disabled") return reject("Not started: local AI for briefings is disabled on this bridge.");
     return reject(choice.reason === "model" ? "Not started: this chat belongs to the local AI model, and none is set up."
       : "Not started: automations.json on the bridge could not be used, so it is unclear which AI may read this chat.");
   }
@@ -3761,6 +3762,8 @@ function handleScheduleFollowUp(rt, sid, email, msg, send) {
     } else {
       const stopped = r.errorClass === "stopped" || inflight.abortedByStop;
       const message = stopped ? "Stopped." : r.errorClass === "summarize_timeout" ? "The answer took too long and was stopped."
+        : r.problems?.includes("cloud_not_disabled") ? "Ollama did not confirm that cloud processing is disabled. Check its cloud setting and restart Ollama before retrying."
+        : r.problems?.some((p) => p === "context_unknown" || p === "context_too_small") ? "Ollama could not confirm a context window large enough for this chat."
         : r.errorClass === "local_unavailable" ? "The local AI model on this machine could not be used."
         : r.problems?.includes("input_too_long") ? "This chat is too long for the local AI model."
         : r.problems?.includes("answer_too_long") ? "The answer exceeded the local AI output limit." : "The answer could not be written.";

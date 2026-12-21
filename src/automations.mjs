@@ -43,7 +43,7 @@ export const LATE_AFTER_MS = 2 * 3600 * 1000;
 export const MANUAL_THROTTLE_MS = 2 * 60 * 1000;
 export const TICK_MS = 30 * 1000;
 const FINAL = new Set(["done", "failed", "skipped"]);
-const NON_RETRYABLE = new Set(["collect_invalid", "collect_too_large", "profile_mismatch", "engine_unconfirmed"]);
+const NON_RETRYABLE = new Set(["collect_invalid", "collect_too_large", "profile_mismatch", "engine_unconfirmed", "local_disabled"]);
 const CHANNEL_STATES = new Set(["sent", "failed", "unknown", "off", "pending", "held"]);
 
 export function ensureAutomationSchema(db) {
@@ -143,7 +143,7 @@ export function publicRun(run, now = Date.now()) {
  *   capacity() → boolean   a turn slot is free right now
  *   knownOwners() → string[]
  */
-export function createAutomations({ db, configPath, workDir, emergency, log = () => {}, now = Date.now, deps }) {
+export function createAutomations({ db, configPath, workDir, emergency, log = () => {}, now = Date.now, localEnabled = true, deps }) {
   ensureAutomationSchema(db);
   mkdirSync(workDir, { recursive: true, mode: 0o700 });
   let loaded = { enabled: false, reason: "not_configured", detail: null, config: null };
@@ -190,6 +190,8 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
 
   const register = (h, on) => { if (on) active.add(h); else active.delete(h); };
   const stopped = () => emergency?.active === true;
+  const disabledEngine = (r) => localEnabled || r.engine === "claude" ? null
+    : r.engine === "local" ? "local_disabled" : "engine_unconfirmed";
 
   function reload() {
     loaded = loadAutomationsConfig(configPath, { knownOwners: deps.knownOwners() });
@@ -348,6 +350,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
   }
 
   async function notifyFailure(a, r, cls) {
+    if (disabledEngine(r)) return;
     const late = cls === "late";
     if (late ? (r.lateSent || r.noticeSent) : r.noticeSent) return;
     if (stopped()) {
@@ -419,6 +422,8 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
       if ((r.engine !== "local" && r.engine !== "claude") || (r.engine === "claude" && a.engine === "local")) {
         await fail(a, r, "engine_unconfirmed"); return "failed";
       }
+      const disabled = disabledEngine(r);
+      if (disabled) { await fail(a, r, disabled); return "failed"; }
       a = { ...a, engine: r.engine, localModel: r.localModel };
       r.attempts += 1;
       r.state = "collecting";
@@ -501,7 +506,11 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
         if (!a || !tryLock(a.id, row.id)) continue;
         try {
           const r = rowToRun(row);
-          if (pastWindow(a, r)) {
+          const disabled = disabledEngine(r);
+          if (disabled) {
+            r.delivery = { telegram: "off", push: "off" };
+            await fail(a, r, disabled);
+          } else if (pastWindow(a, r)) {
             // Same rule as a run that finishes late: kept, not sent.
             r.state = "done"; r.errorClass = "expired"; r.endedAt = r.endedAt ?? now();
             r.delivery = { telegram: "off", push: "off" };
@@ -658,6 +667,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
       const a = r ? automationById(Q.byId.get(runId).automation_id) : null;
       if (!r || !a) return { ok: false, error: "not_deliverable" };
       if (r.state !== "done" || !r.summary) return { ok: false, error: "not_deliverable" };
+      if (disabledEngine(r)) return { ok: false, error: "not_deliverable" };
       if (stopped()) return { ok: false, error: "emergency" };
       if (now() - (lastResend.get(r.id) || -Infinity) < MANUAL_THROTTLE_MS) return { ok: false, error: "throttled" };
       if (!tryLock(a.id, r.id)) return { ok: false, error: "busy" };

@@ -225,12 +225,16 @@ const Q = {
       SELECT NULLIF(model, '') FROM messages WHERE session_id = sessions.id AND role = 'assistant' AND engine = 'local'
       ORDER BY ts DESC, rowid DESC LIMIT 1
     ), ?)
-    WHERE origin = 'schedule' AND automation_id = ? AND schedule_local_model IS NULL
+    WHERE origin = 'schedule' AND user_email = ? AND automation_id = ? AND schedule_local_model IS NULL
   `),
   pinScheduleChat: db.prepare(`
     UPDATE sessions SET schedule_local_model = ? WHERE id = ? AND origin = 'schedule' AND schedule_local_model IS NULL
   `),
-  hasClaudeScheduleTurn: db.prepare(`SELECT 1 FROM messages WHERE session_id = ? AND role = 'assistant' AND engine = 'claude' AND origin = 'schedule' LIMIT 1`),
+  hasClaudeScheduleTurn: db.prepare(`
+    SELECT 1 FROM messages WHERE session_id = ? AND role = 'assistant'
+      AND engine = 'claude' AND origin = 'schedule' AND length(trim(content)) > 0
+    LIMIT 1
+  `),
   sessionOrigin: db.prepare(`SELECT origin, automation_id FROM sessions WHERE id = ?`),
   setTurnOrigin: db.prepare(`UPDATE messages SET origin = ?, profile = ? WHERE id = ? AND session_id = ?`),
   setTurnEnd: db.prepare(`UPDATE messages SET end_kind = ?, tool_count = ? WHERE id = ? AND session_id = ?`),
@@ -512,8 +516,8 @@ export function scheduleLocalModel(sid) {
   return Q.scheduleLocalModel.get(sid)?.schedule_local_model ?? null;
 }
 
-export function pinScheduleChats(automationId, model) {
-  Q.pinScheduleChats.run(model, automationId);
+export function pinScheduleChats(owner, automationId, model) {
+  Q.pinScheduleChats.run(model, owner, automationId);
 }
 
 export function pinScheduleChat(sid, model) {

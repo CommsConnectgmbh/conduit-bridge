@@ -9,18 +9,22 @@ import { promisify } from "node:util";
 import { contextFor, isLocalModelName, runIsolatedLocal } from "../src/isolated-local.mjs";
 import { followUpEngine } from "../src/schedule-engine.mjs";
 
-const SHOW = { details: { parameter_size: "11.9B" }, capabilities: ["completion"] };
+const SHOW = { details: { parameter_size: "11.9B" }, capabilities: ["completion"],
+  model_info: { "general.architecture": "gemma4", "gemma4.context_length": 131072 } };
+const CLOUD_OFF = { cloud: { disabled: true } };
 const say = (content) => ({ message: { role: "assistant", content }, done: false });
 const END = { message: { role: "assistant", content: "" }, done: true, done_reason: "stop", prompt_eval_count: 50, eval_count: 7 };
 const SECRET = "SECRET-MAIL-TEXT";
 
 /** lines: objects, raw strings or Uint8Arrays; hang: never ends by itself. */
-function service({ show = SHOW, showStatus = 200, chatStatus = 200, lines = [say("Hallo"), END], hang = false, down = false } = {}) {
+function service({ show = SHOW, showStatus = 200, status = CLOUD_OFF, statusCode = 200,
+  statusRaw, chatStatus = 200, lines = [say("Hallo"), END], hang = false, down = false } = {}) {
   const calls = [];
   const fetchFn = async (url, o) => {
-    calls.push({ url, ...o, body: JSON.parse(o.body) });
+    calls.push({ url, ...o, body: o.body ? JSON.parse(o.body) : undefined });
     if (down) throw new TypeError("fetch failed");
     if (url.endsWith("/api/show")) return new Response(JSON.stringify(show), { status: showStatus });
+    if (url.endsWith("/api/status")) return new Response(statusRaw ?? JSON.stringify(status), { status: statusCode });
     const enc = new TextEncoder();
     return new Response(new ReadableStream({
       start(c) {
@@ -52,13 +56,46 @@ test("a good run: fixed loopback address whatever the environment says, no tools
     const r = await run();
     assert.equal(r.ok, true); assert.equal(r.text, "Hallo"); assert.deepEqual(r.seen, ["Hallo"]);
     assert.deepEqual(r.usage, { in: 50, out: 7 });
-    assert.deepEqual(r.calls.map((c) => c.url), ["http://127.0.0.1:11434/api/show", "http://127.0.0.1:11434/api/chat"]);
+    assert.deepEqual(r.calls.map((c) => [c.method, c.url]), [
+      ["POST", "http://127.0.0.1:11434/api/show"],
+      ["GET", "http://127.0.0.1:11434/api/status"],
+      ["POST", "http://127.0.0.1:11434/api/chat"],
+    ]);
     assert.ok(r.calls.every((c) => c.redirect === "error"));
     assert.ok(!JSON.stringify(r.calls[0]).includes(SECRET), "the check carries no text");
-    const b = r.calls[1].body;
+    assert.equal(r.calls[1].body, undefined);
+    const b = r.calls[2].body;
     assert.deepEqual([b.stream, b.think, b.truncate, b.shift, "tools" in b], [true, false, false, false, false]);
     assert.deepEqual(b.messages, [{ role: "user", content: SECRET }]);
   } finally { if (before === undefined) delete process.env.OLLAMA_HOST; else process.env.OLLAMA_HOST = before; }
+});
+
+test("no prompt is sent unless /api/status explicitly reports cloud.disabled true", async () => {
+  for (const opts of [{ statusCode: 404 }, { statusCode: 302 }, { statusRaw: "invalid" }, { status: null },
+    { status: {} }, { status: { cloud: { disabled: false } } }, { status: { cloud: { disabled: "true" } } }]) {
+    const r = await run(opts);
+    failed(r, "local_unavailable", "cloud_not_disabled");
+    assert.equal(sent(r), false);
+  }
+});
+
+test("model context is required and must cover the requested num_ctx", async () => {
+  const withInfo = (model_info) => ({ show: { ...SHOW, model_info } });
+  for (const info of [null, {}, { "gemma4.context_length": 32768 },
+    { "general.architecture": "gemma4", "other.context_length": 32768 },
+    { "general.architecture": "gemma4", "gemma4.context_length": "32768" }]) {
+    const r = await run(withInfo(info));
+    failed(r, "local_unavailable", "context_unknown");
+    assert.equal(sent(r), false);
+  }
+  const limit = (n) => withInfo({ "general.architecture": "gemma4", "gemma4.context_length": n });
+  const small = await run(limit(16383));
+  failed(small, "local_unavailable", "context_too_small");
+  assert.equal(sent(small), false);
+  assert.equal((await run(limit(16384))).ok, true);
+  const tokenRich = await run(limit(16384), { args: { input: "🧪".repeat(3000) } });
+  failed(tokenRich, "local_unavailable", "context_too_small");
+  assert.equal(tokenRich.calls.length, 1, "the prompt's UTF-8 bytes must determine the requested window");
 });
 
 test("no text leaves unless the service says the model runs here", async () => {
@@ -101,7 +138,7 @@ test("an answer above the limit fails; too long an input is refused before sendi
   const long = await run({}, { args: { input: "x".repeat(400_000) } });
   failed(long, "summarize_failed", "input_too_long"); assert.equal(long.calls.length, 0);
   assert.equal(contextFor(100), 16384);
-  assert.equal(contextFor(28_000), 24576);
+  assert.equal(contextFor(28_000), 40960);
 });
 
 test("stop and deadline end the request and keep nothing", async () => {
@@ -179,6 +216,7 @@ test("Node's environment proxy sees no requests from the local engine", async (t
     paths.push(req.url);
     req.resume();
     if (req.url === "/api/show") return res.end(JSON.stringify(SHOW));
+    if (req.url === "/api/status") return res.end(JSON.stringify(CLOUD_OFF));
     res.writeHead(307, { location: address + "/redirect" }).end();
   });
   await new Promise((resolve, reject) => {
@@ -198,7 +236,7 @@ test("Node's environment proxy sees no requests from the local engine", async (t
     const result = await runIsolatedLocal({ model: "invented:1b", input: "synthetic note", deadlineMs: 2000 });
     console.log(JSON.stringify(result));
   `);
-  assert.deepEqual(paths, ["/api/show", "/api/chat"]);
+  assert.deepEqual(paths, ["/api/show", "/api/status", "/api/chat"]);
   assert.deepEqual(requests, []);
   assert.deepEqual(JSON.parse(stdout).problems, ["refused"]);
 });

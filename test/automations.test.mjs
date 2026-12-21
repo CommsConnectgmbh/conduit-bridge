@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync, existsSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAutomations, MAX_ATTEMPTS, RETRY_MS, LATE_AFTER_MS } from "../src/automations.mjs";
@@ -35,7 +35,7 @@ const SOURCES_ALL_FAIL = JSON.stringify({ version: 1, sources: [
   { id: "mail", title: "Unread mail", status: "error", count: null, fetchedAt: "2026-11-24T06:00:01+01:00", text: "" },
 ] });
 
-function setup({ deliverBody = null, pushImpl: pushFn = null, collectBody = `cat <<'EOF'\n${SOURCES_OK}\nEOF`, deliver = true, push = true, extra = {}, summarize, emergency = { active: false }, capacity = () => true, extraSources, clock } = {}) {
+function setup({ deliverBody = null, pushImpl: pushFn = null, collectBody = `cat <<'EOF'\n${SOURCES_OK}\nEOF`, deliver = true, push = true, extra = {}, summarize, emergency = { active: false }, capacity = () => true, extraSources, builtinConfig, clock } = {}) {
   const dir = sandbox();
   const out = join(dir, "delivered.jsonl");
   const collect = script(dir, "collect", collectBody);
@@ -55,7 +55,7 @@ function setup({ deliverBody = null, pushImpl: pushFn = null, collectBody = `cat
     db, configPath, workDir: join(dir, "work"), emergency, now: () => time.t,
     deps: {
       knownOwners: () => [OWNER],
-      capacity, extraSources, connectionsOwner: () => OWNER,
+      capacity, extraSources, builtinConfig, connectionsOwner: () => OWNER,
       summarize: summarize || (async (x) => { calls.summarize.push(x); return { ok: true, sessionId: "s1", messageId: "m1", text: "Short summary.\n---\nDetails here.", usage: { in: 100, out: 20 }, durationMs: 1234 }; }),
       push: pushFn || (async (x) => { calls.push.push(x); return "sent"; }),
     },
@@ -618,6 +618,59 @@ ptest("config: a file that cannot be reached is rejected, not taken for missing"
   writeFileSync(join(dir, "plain"), "x");
   assert.equal(loadAutomationsConfig(join(dir, "plain", "automations.json"), { knownOwners: [OWNER] }).reason, "invalid_config");
   assert.equal(loadAutomationsConfig(join(dir, "automations.json"), { knownOwners: [OWNER] }).reason, "not_configured");
+});
+
+ptest("a dangling automations file link blocks the enabled app briefing and its connector", async () => {
+  let appConfig;
+  const connectorCalls = [];
+  const s = setup({
+    builtinConfig: () => appConfig,
+    extraSources: async (options) => { connectorCalls.push(options); return []; },
+  });
+  appConfig = loadAutomationsConfig(s.configPath, { knownOwners: [OWNER] }).config;
+  unlinkSync(s.configPath);
+  s.auto.reload();
+  assert.equal(s.auto.status().source, "app", "the app briefing is enabled");
+
+  symlinkSync(join(s.dir, "missing.json"), s.configPath);
+  s.auto.reload();
+  await s.auto.tick();
+  assert.deepEqual(s.auto.status(), { enabled: false, reason: "invalid_config", tz: null, automations: [] });
+  assert.deepEqual(s.auto.runNow("briefing"), { ok: false, error: "disabled" });
+  assert.equal(connectorCalls.length, 0);
+  assert.equal(s.calls.summarize.length, 0);
+});
+
+ptest("retries with no stored engine or with Claude after switching to local fail before collection", async () => {
+  const dir = sandbox();
+  const marker = join(dir, "collect-ran");
+  const connectorCalls = [];
+  const s = setup({
+    extra: { engine: "local", localModel: "invented:1b" },
+    collectBody: `touch "${marker}"\ncat <<'EOF'\n${SOURCES_OK}\nEOF`,
+    extraSources: async (options) => { connectorCalls.push(options); return []; },
+    push: false,
+    deliver: false,
+  });
+  // Keep the current scheduled slot out of the way of these two manually
+  // seeded retries so that any collector call must come from a retry.
+  s.time.t += 8 * 3_600_000;
+  const insert = s.db.prepare(`INSERT INTO automation_runs
+    (id, automation_id, kind, tz, state, attempts, next_attempt_at, delivery, created_at, engine)
+    VALUES (?, 'briefing', 'manual', ?, 'claimed', 1, ?, '{"telegram":"off","push":"off"}', ?, ?)`);
+  insert.run("legacy", TZ, s.time.t, s.time.t - RETRY_MS, null);
+  insert.run("claude-retry", TZ, s.time.t, s.time.t - RETRY_MS, "claude");
+  await s.auto.tick();
+  for (const id of ["legacy", "claude-retry"]) {
+    const run = s.auto._get(id);
+    assert.equal(run.state, "failed", id);
+    assert.equal(run.errorClass, "engine_unconfirmed", id);
+    assert.equal(run.attempts, 1, id);
+  }
+  assert.equal(s.auto.status().automations[0].lastRun.errorClass, "engine_unconfirmed");
+  assert.equal(existsSync(marker), false, "owner collector must not start");
+  assert.equal(connectorCalls.length, 0);
+  assert.equal(s.calls.summarize.length, 0);
 });
 
 ptest("a local retry keeps its engine and model after restart and config reset", async () => {

@@ -33,7 +33,7 @@
 //   "alerts": { "deliver": ["/Users/me/.local/bin/briefing-deliver"], "push": true }
 // }
 
-import { readFileSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { isValidZone, parseTime, systemZone } from "./schedule-time.mjs";
 import { isLocalModelName } from "./isolated-local.mjs";
@@ -70,12 +70,13 @@ function uid() {
 /** Owner-only file in a folder nobody else can write to. */
 function checkPrivateFile(path) {
   let st;
-  try { st = statSync(path); } catch (e) {
-    // Only a file that is not there means "not set up". One that cannot be
-    // read is rejected: the app's own briefing must not take its place.
+  try { st = lstatSync(path); } catch (e) {
+    // Only an absent entry allows the briefing set up in the app.
     if (e?.code === "ENOENT") throw new ConfigError("not_configured", "no automations file");
     throw new ConfigError("invalid_config", `automations file cannot be read (${e?.code || "unknown"})`);
   }
+  // An existing link still counts as configuration if its target is gone.
+  if (st.isSymbolicLink()) st = statSync(path);
   if (!st.isFile()) throw new ConfigError("invalid_config", "automations file is not a regular file");
   const me = uid();
   if (me !== null && st.uid !== me) throw new ConfigError("invalid_config", "automations file is not owned by the bridge user");

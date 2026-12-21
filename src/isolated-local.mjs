@@ -6,8 +6,8 @@
 //   - fixed loopback address, no redirects. OLLAMA_HOST and every other
 //     environment variable are ignored on purpose: the service may be moved
 //     for ordinary chats, never for this one;
-//   - before any text is sent, the service must positively describe the model
-//     as one that runs here (an Ollama tag can stand for a cloud model);
+//   - before any text is sent, the service must describe an on-device model
+//     with sufficient context and confirm that cloud processing is disabled;
 //   - nothing falls back to another engine. If this fails, the run fails.
 //
 // Same contract as runIsolatedClaude (isolated-claude.mjs): no tools, resolves
@@ -21,20 +21,22 @@ export const LOCAL_ORIGIN = "http://127.0.0.1:11434";
 // A dedicated agent bypasses the global agent and fetch's proxy settings.
 const localAgent = new Agent();
 
-function requestLocal(url, { method, signal, headers, body }) {
+export function requestLocal(url, { method, signal, headers, body }) {
+  if (new URL(url).origin !== LOCAL_ORIGIN) throw new Error("Ollama requests must use the fixed loopback origin");
   return new Promise((resolve, reject) => {
     const req = request(url, {
       method, signal, agent: localAgent,
-      headers: { ...headers, "content-length": Buffer.byteLength(body) },
+      headers: body === undefined ? headers : { ...headers, "content-length": Buffer.byteLength(body) },
     }, (res) => resolve({ status: res.statusCode, body: res, json: () => json(res) }));
     req.on("error", reject);
     req.end(body);
   });
 }
 
-const SHOW_TIMEOUT_MS = 10_000;
+const CHECK_TIMEOUT_MS = 10_000;
 const MAX_LINE_CHARS = 4 * 1024 * 1024;
 const MAX_OUTPUT_TOKENS = 6000;
+const TEMPLATE_TOKEN_RESERVE = 1024;
 const MIN_CONTEXT = 16_384;
 const MAX_CONTEXT = 131_072;
 const NAME_RE = /^[a-z0-9][a-z0-9._:/-]{0,179}$/i;
@@ -45,12 +47,11 @@ export function isLocalModelName(name) {
 }
 
 /**
- * Context size for an input, or null if it is too long. German mail text
- * measured 2.3 characters per token; 2 leaves room. Too small a context would
- * make the service drop the beginning of the input without a word.
+ * Budget one token per UTF-8 byte instead of assuming language text will
+ * compress. Leave space for the chat template and generated answer.
  */
-export function contextFor(chars) {
-  const need = Math.ceil(chars / 2) + MAX_OUTPUT_TOKENS;
+export function contextFor(bytes) {
+  const need = bytes + TEMPLATE_TOKEN_RESERVE + MAX_OUTPUT_TOKENS;
   const ctx = Math.max(MIN_CONTEXT, Math.ceil(need / 8192) * 8192);
   return ctx > MAX_CONTEXT ? null : ctx;
 }
@@ -78,6 +79,7 @@ export async function runIsolatedLocal({ model, input, deadlineMs = SUMMARIZE_DE
   const post = (path, body, signal) => fetchFn(LOCAL_ORIGIN + path, {
     method: "POST", redirect: "error", signal, headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });
+  const get = (path, signal) => fetchFn(LOCAL_ORIGIN + path, { method: "GET", redirect: "error", signal });
 
   let text = "";
   let usage = null;
@@ -85,9 +87,10 @@ export async function runIsolatedLocal({ model, input, deadlineMs = SUMMARIZE_DE
   let problems = [];
   try {
     if (!isLocalModelName(model)) throw new RunError("local_unavailable", "not_local");
-    const numCtx = contextFor(input.length);
+    const numCtx = contextFor(Buffer.byteLength(input));
     if (numCtx === null) throw new RunError("summarize_failed", "input_too_long");
-    await checkRunsHere(model, post, ac.signal);
+    await checkRunsHere(model, numCtx, post, ac.signal);
+    await checkCloudDisabled(get, ac.signal);
     ac.signal.throwIfAborted();
     let res;
     try {
@@ -124,10 +127,10 @@ export async function runIsolatedLocal({ model, input, deadlineMs = SUMMARIZE_DE
 }
 
 /** The service must say that this model is stored and computed here. */
-async function checkRunsHere(model, post, signal) {
+async function checkRunsHere(model, numCtx, post, signal) {
   let info;
   try {
-    const res = await post("/api/show", { model }, AbortSignal.any([signal, AbortSignal.timeout(SHOW_TIMEOUT_MS)]));
+    const res = await post("/api/show", { model }, AbortSignal.any([signal, AbortSignal.timeout(CHECK_TIMEOUT_MS)]));
     if (res.status !== 200) throw new Error("status");
     info = await res.json();
   } catch { throw new RunError("local_unavailable", "unreachable"); }
@@ -135,6 +138,19 @@ async function checkRunsHere(model, post, signal) {
     || !Array.isArray(info.capabilities) || !info.capabilities.includes("completion")) {
     throw new RunError("local_unavailable", "not_local");
   }
+  const metadata = info.model_info;
+  const architecture = metadata?.["general.architecture"];
+  const limit = typeof architecture === "string" && architecture ? metadata[`${architecture}.context_length`] : undefined;
+  if (!Number.isSafeInteger(limit) || limit <= 0) throw new RunError("local_unavailable", "context_unknown");
+  if (limit < numCtx) throw new RunError("local_unavailable", "context_too_small");
+}
+
+async function checkCloudDisabled(get, signal) {
+  try {
+    const res = await get("/api/status", AbortSignal.any([signal, AbortSignal.timeout(CHECK_TIMEOUT_MS)]));
+    if (res.status === 200 && (await res.json())?.cloud?.disabled === true) return;
+  } catch { /* Missing or unverifiable status is treated like enabled cloud. */ }
+  throw new RunError("local_unavailable", "cloud_not_disabled");
 }
 
 function isRemote(record) {

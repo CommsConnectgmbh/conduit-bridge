@@ -15,7 +15,7 @@
 // POSIX only: the stand-in CLI and commands are shebang scripts.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, chmodSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,11 +30,19 @@ import { generateVapidPrivateKey } from "../../src/webpush.mjs";
 const POSIX = process.platform !== "win32";
 const HOST = "auto.tunnel.example";
 const SID_LIVE = "abcdabcd-cccc-4222-8333-444455556666";
+const SID_OLD_CLAUDE = "abcdabcd-cccc-4222-8333-444455556667";
 const EMAIL = "owner@example.com";
 const VAPID = generateVapidPrivateKey();
 
 let dir, fakeLog, deliverLog, journalDir, bridge = null, bridgeKey, device, pairPort, port, collectPidFile;
-const freePort = () => new Promise((res) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)); }); });
+const freePort = () => new Promise((resolve, reject) => {
+  const listener = net.createServer();
+  listener.once("error", reject);
+  listener.listen(0, "127.0.0.1", () => {
+    const port = listener.address().port;
+    listener.close(() => resolve(port));
+  });
+});
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const lines = (f) => (existsSync(f) ? readFileSync(f, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -44,9 +52,9 @@ function utcHHMM(ms) {
   return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
 }
 
-async function startBridge(env = {}) {
+async function startBridge(env = {}, nodeArgs = []) {
   const logs = { text: "" };
-  const proc = spawn(process.execPath, [fileURLToPath(new URL("../../src/server.mjs", import.meta.url))], {
+  const proc = spawn(process.execPath, [...nodeArgs, fileURLToPath(new URL("../../src/server.mjs", import.meta.url))], {
     env: {
       PATH: process.env.PATH, HOME: join(dir, "home"), BRIDGE_PORT: String(port), PAIR_PORT: String(pairPort),
       PAIR_PUBLIC_HOST: HOST, PAIR_OWNER_EMAIL: EMAIL, DB_DIR: join(dir, "db"), LOG_DIR: join(dir, "logs"),
@@ -213,6 +221,22 @@ EOF
   writeFileSync(join(dir, "db", "automations.json"), JSON.stringify(cfg));
   chmodSync(join(dir, "db", "automations.json"), 0o600);
   port = await freePort(); pairPort = await freePort();
+  const legacy = join(dir, "legacy");
+  mkdirSync(legacy);
+  const repo = fileURLToPath(new URL("../../", import.meta.url));
+  const source = execFileSync("git", ["archive", "1890b5a", "src"], { cwd: repo, maxBuffer: 8 * 1024 * 1024 });
+  execFileSync("tar", ["xf", "-"], { cwd: legacy, input: source });
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { db, createScheduleSession, insertUserMessage, insertAssistantPlaceholder, setTurnOrigin, appendAssistant } from "./src/db.mjs";
+    import { ensureAutomationSchema } from "./src/automations.mjs";
+    ensureAutomationSchema(db);
+    createScheduleSession("${SID_OLD_CLAUDE}", "${EMAIL}", "Old fictional briefing", "briefing");
+    insertUserMessage("${SID_OLD_CLAUDE}", "old-user", "Old fictional question.");
+    insertAssistantPlaceholder("${SID_OLD_CLAUDE}", "old-answer", "old-user", "opus", "ok", "claude");
+    setTurnOrigin("${SID_OLD_CLAUDE}", "old-answer", "schedule", "scheduled");
+    appendAssistant("old-answer", "Old fictional answer.", "${SID_OLD_CLAUDE}");
+    db.close();
+  `], { cwd: legacy, env: { HOME: join(dir, "home"), DB_DIR: join(dir, "db") } });
 });
 
 after(async () => {
@@ -335,6 +359,13 @@ test("scheduled briefing end to end, follow-up, profile check, emergency stop, s
   const today = wk.body.days[6];
   assert.ok(today.turns.ok >= 2);
   assert.equal(today.briefing.state, "done");
+  const legacy = await client({ sid: SID_OLD_CLAUDE });
+  await legacy.send({ type: "prompt", content: "Fictional follow-up question", userMessageId: "u-old", assistantMessageId: "a-old" });
+  assert.equal((await legacy.waitFor(isTerminal("a-old"), "upgraded chat follow-up")).type, "done");
+  assert.match(lines(fakeLog).at(-1).stdin, /Old fictional answer/);
+  const legacyMessages = await c.call("GET", `/api/sessions/${SID_OLD_CLAUDE}/messages`);
+  assert.equal(legacyMessages.body.messages.find((m) => m.id === "a-old").content, "Follow-up answer.");
+  await legacy.close();
   const files = readdirSync(journalDir).filter((n) => n.startsWith("Conduit-Journal-"));
   const all = files.map((n) => readFileSync(join(journalDir, n), "utf8")).join("\n");
   assert.match(all, /Herkunft: `schedule` · Rechte: `scheduled`/);
@@ -415,39 +446,71 @@ case "$2" in prs) echo '[{"url":"https://github.com/acme/app/pull/7","title":"Fi
   renameSync(join(dir, "db", "automations.json.off"), join(dir, "db", "automations.json"));
 });
 
-// Once an automation is set to the local model, questions in its chats never
-// reach Claude, also when the local model cannot answer. The model named here
-// is installed nowhere, so the result is the same with and without Ollama.
-test("local engine: a follow-up never falls back to Claude", { skip: !POSIX, timeout: 60_000 }, async () => {
+test("local follow-up checks the Ollama cloud lock on every question and never falls back to Claude", { skip: !POSIX, timeout: 60_000 }, async () => {
   await stopBridge();
+  const ollamaLog = join(dir, "ollama.jsonl");
+  const preload = join(dir, "fake-ollama.mjs");
+  // Intercept only Ollama's reserved address so the test cannot contact
+  // a real instance and the bridge sockets still use the real transport.
+  writeFileSync(preload, `
+import http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
+import { EventEmitter } from "node:events";
+import { Readable } from "node:stream";
+import { appendFileSync } from "node:fs";
+const request = http.request;
+http.request = function (url, options, callback) {
+  if (!String(url).startsWith("http://127.0.0.1:11434/")) return request.apply(this, arguments);
+  const path = new URL(url).pathname;
+  const req = new EventEmitter();
+  req.end = (body) => {
+    appendFileSync(${JSON.stringify(ollamaLog)}, JSON.stringify({path, method: options.method, body: body && JSON.parse(body)}) + "\\n");
+    const show = { details: { parameter_size: "1B" }, capabilities: ["completion"],
+      model_info: { "general.architecture": "invented", "invented.context_length": 131072 } };
+    const status = process.env.TEST_CLOUD_LOCK === "unknown" ? {} : { cloud: { disabled: process.env.TEST_CLOUD_LOCK === "off" } };
+    const answer = { message: { content: "Invented follow-up answer." }, done: true, done_reason: "stop", prompt_eval_count: 600, eval_count: 8 };
+    const response = Readable.from([Buffer.from(JSON.stringify(path === "/api/show" ? show : path === "/api/status" ? status : answer) + "\\n")]);
+    response.statusCode = 200;
+    queueMicrotask(() => callback(response));
+  };
+  return req;
+};
+syncBuiltinESMExports();
+`);
   const file = join(dir, "db", "automations.json");
   const cfg = JSON.parse(readFileSync(file, "utf8"));
   const write = (extra) => writeFileSync(file, JSON.stringify({ ...cfg, automations: cfg.automations.map((a) => (a.id === "briefing" ? { ...a, ...extra } : a)) }), { mode: 0o600 });
   const claudeRuns = () => lines(fakeLog).length;
   let chat = null;
-  const ask = async (n, message = /local AI model on this machine/) => {
-    bridge = await startBridge();
+  const ask = async (n, cloud, errorMessage, endpoints) => {
+    bridge = await startBridge({ TEST_CLOUD_LOCK: cloud }, ["--import", preload]);
     const c = await pairedClient();
     const sid = (await c.call("GET", "/api/sessions")).body.sessions.find((s) => s.automationId === "briefing").id;
     chat = sid;
     const before = claudeRuns();
+    const previousRequests = lines(ollamaLog).length;
     const f = await client({ sid });
     await f.send({ type: "prompt", content: "What time is the dentist?", userMessageId: `u-${n}`, assistantMessageId: `a-${n}`, engine: "claude" });
     const end = await f.waitFor(isTerminal(`a-${n}`), "local follow-up");
     assert.equal(f.frames.find((x) => x.type === "started").engine, "local");
-    assert.equal(end.type, "error");
-    assert.match(end.message, message);
+    assert.equal(end.type, errorMessage ? "error" : "done");
+    if (errorMessage) assert.match(end.message, errorMessage);
+    const requests = lines(ollamaLog).slice(previousRequests);
+    assert.deepEqual(requests.map(({ method, path }) => `${method} ${path}`), endpoints);
+    if (!errorMessage) assert.match(requests.at(-1).body.messages[0].content, /What time is the dentist\?/);
     assert.equal(claudeRuns(), before, "Claude was not started");
     await f.close(); await c.close(); await stopBridge();
   };
   write({ engine: "local", localModel: "conduit-test-not-installed:0b" });
-  await ask("local1");
+  const preflight = ["POST /api/show", "GET /api/status"];
+  await ask("local1", "off", null, [...preflight, "POST /api/chat"]);
   write({});
-  await ask("local2"); // set back to Claude: this chat stays local
+  await ask("local2", "on", /cloud processing/i, preflight);
+  await ask("local3", "unknown", /cloud processing/i, preflight);
   // The whole chat goes to the local model or none of it.
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(join(dir, "db", "db.sqlite"));
   db.prepare("UPDATE messages SET content = ? WHERE id = (SELECT id FROM messages WHERE session_id = ? AND role = 'assistant' AND content != '' LIMIT 1)").run("x".repeat(300_000), chat);
   db.close();
-  await ask("local3", /too long for the local AI model/);
+  await ask("local4", "off", /too long for the local AI model/, []);
 });
