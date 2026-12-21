@@ -1,4 +1,4 @@
-// Which engine may answer in a chat that an automation created. Such a chat
+// Identify which engine a chat created by an automation belongs to. Such a chat
 // holds text derived from the owner's mail, calendar and CRM. Once the local
 // model wrote in it, or once its automation is set to the local model, no
 // question in it goes to Claude again. What cannot be known is refused.
@@ -11,11 +11,11 @@
  * remembered: model the automation was last set to while it was local, or null.
  * rejected:   automations.json exists but could not be used, so nobody knows
  *             what it says about this automation.
- * Returns { engine: "claude" }, { engine: "local", model } or
- * { engine: null, reason: "config" | "model" } when the question is refused.
+ * Returns { engine: "claude" }, { engine: "local", model } (empty when unnamed)
+ * or { engine: null, reason: "config" } when the choice is unknown.
  */
 export function followUpEngine({ pinned = null, localUsed = null, automation = null, remembered = null, rejected = false }) {
-  const local = (model) => (model ? { engine: "local", model } : { engine: null, reason: "model" });
+  const local = (model) => ({ engine: "local", model: model || "" });
   if (pinned !== null) return local(pinned);
   if (automation?.engine === "local") return local(automation.localModel);
   if (localUsed !== null) return local(localUsed || remembered);

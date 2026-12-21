@@ -446,12 +446,12 @@ case "$2" in prs) echo '[{"url":"https://github.com/acme/app/pull/7","title":"Fi
   renameSync(join(dir, "db", "automations.json.off"), join(dir, "db", "automations.json"));
 });
 
-test("local follow-up checks the Ollama cloud lock on every question and never falls back to Claude", { skip: !POSIX, timeout: 60_000 }, async () => {
+test("a local briefing creates its own chat and refuses WebSocket questions before either model starts", { skip: !POSIX, timeout: 60_000 }, async () => {
   await stopBridge();
   const ollamaLog = join(dir, "ollama.jsonl");
   const preload = join(dir, "fake-ollama.mjs");
-  // Intercept only Ollama's reserved address so the test cannot contact
-  // a real instance and the bridge sockets still use the real transport.
+  // Intercept the reserved Ollama address. The bridge's WebSocket still
+  // uses real transport; TCP affinity is covered in isolated-local.test.mjs.
   writeFileSync(preload, `
 import http from "node:http";
 import { syncBuiltinESMExports } from "node:module";
@@ -459,58 +459,63 @@ import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { appendFileSync } from "node:fs";
 const request = http.request;
+const socket = { destroyed: false };
 http.request = function (url, options, callback) {
   if (!String(url).startsWith("http://127.0.0.1:11434/")) return request.apply(this, arguments);
   const path = new URL(url).pathname;
   const req = new EventEmitter();
   req.end = (body) => {
-    appendFileSync(${JSON.stringify(ollamaLog)}, JSON.stringify({path, method: options.method, body: body && JSON.parse(body)}) + "\\n");
+    appendFileSync(${JSON.stringify(ollamaLog)}, JSON.stringify({path, method: options.method}) + "\\n");
     const show = { details: { parameter_size: "1B" }, capabilities: ["completion"],
       model_info: { "general.architecture": "invented", "invented.context_length": 131072 } };
-    const status = process.env.TEST_CLOUD_LOCK === "unknown" ? {} : { cloud: { disabled: process.env.TEST_CLOUD_LOCK === "off" } };
-    const answer = { message: { content: "Invented follow-up answer." }, done: true, done_reason: "stop", prompt_eval_count: 600, eval_count: 8 };
+    const status = { cloud: { disabled: true } };
+    const answer = { message: { content: "Invented local briefing." }, done: true, done_reason: "stop", prompt_eval_count: 600, eval_count: 8 };
     const response = Readable.from([Buffer.from(JSON.stringify(path === "/api/show" ? show : path === "/api/status" ? status : answer) + "\\n")]);
     response.statusCode = 200;
     queueMicrotask(() => callback(response));
   };
+  queueMicrotask(() => req.emit("socket", socket));
   return req;
 };
 syncBuiltinESMExports();
 `);
   const file = join(dir, "db", "automations.json");
   const cfg = JSON.parse(readFileSync(file, "utf8"));
-  const write = (extra) => writeFileSync(file, JSON.stringify({ ...cfg, automations: cfg.automations.map((a) => (a.id === "briefing" ? { ...a, ...extra } : a)) }), { mode: 0o600 });
-  const claudeRuns = () => lines(fakeLog).length;
-  let chat = null;
-  const ask = async (n, cloud, errorMessage, endpoints) => {
-    bridge = await startBridge({ TEST_CLOUD_LOCK: cloud }, ["--import", preload]);
-    const c = await pairedClient();
-    const sid = (await c.call("GET", "/api/sessions")).body.sessions.find((s) => s.automationId === "briefing").id;
-    chat = sid;
-    const before = claudeRuns();
-    const previousRequests = lines(ollamaLog).length;
-    const f = await client({ sid });
-    await f.send({ type: "prompt", content: "What time is the dentist?", userMessageId: `u-${n}`, assistantMessageId: `a-${n}`, engine: "claude" });
-    const end = await f.waitFor(isTerminal(`a-${n}`), "local follow-up");
-    assert.equal(f.frames.find((x) => x.type === "started").engine, "local");
-    assert.equal(end.type, errorMessage ? "error" : "done");
-    if (errorMessage) assert.match(end.message, errorMessage);
-    const requests = lines(ollamaLog).slice(previousRequests);
-    assert.deepEqual(requests.map(({ method, path }) => `${method} ${path}`), endpoints);
-    if (!errorMessage) assert.match(requests.at(-1).body.messages[0].content, /What time is the dentist\?/);
-    assert.equal(claudeRuns(), before, "Claude was not started");
-    await f.close(); await c.close(); await stopBridge();
-  };
-  write({ engine: "local", localModel: "conduit-test-not-installed:0b" });
-  const preflight = ["POST /api/show", "GET /api/status"];
-  await ask("local1", "off", null, [...preflight, "POST /api/chat"]);
-  write({});
-  await ask("local2", "on", /cloud processing/i, preflight);
-  await ask("local3", "unknown", /cloud processing/i, preflight);
-  // The whole chat goes to the local model or none of it.
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(join(dir, "db", "db.sqlite"));
-  db.prepare("UPDATE messages SET content = ? WHERE id = (SELECT id FROM messages WHERE session_id = ? AND role = 'assistant' AND content != '' LIMIT 1)").run("x".repeat(300_000), chat);
-  db.close();
-  await ask("local4", "off", /too long for the local AI model/, []);
+  const id = "local-probe";
+  writeFileSync(file, JSON.stringify({
+    ...cfg, automations: [{
+      id, title: "Local briefing", schedule: { time: utcHHMM(Date.now() + 6 * 3600_000), days: [1, 2, 3, 4, 5, 6, 7] },
+      prompt: "Invented input.", engine: "local", localModel: "invented:1b",
+      // Its own source: connections left by earlier tests may be unreachable.
+      collect: [join(dir, "bin", "collect")],
+    }],
+  }), { mode: 0o600 });
+
+  const claudeBefore = lines(fakeLog).length;
+  bridge = await startBridge({ CONDUIT_CLAUDE_LOGIN_WATCH: "0" }, ["--import", preload]);
+  const c = await pairedClient();
+  assert.equal((await c.call("POST", `/api/automations/${id}/run`)).head.status, 202);
+  const run = await waitRun(c, id, (r) => r.state === "done", "local briefing");
+  assert.ok(run.sessionId);
+  const sessions = (await c.call("GET", "/api/sessions")).body.sessions;
+  assert.equal(sessions.find((s) => s.id === run.sessionId).automationId, id);
+  const original = (await c.call("GET", `/api/sessions/${run.sessionId}/messages`)).body.messages;
+  assert.equal(original.find((m) => m.id === run.messageId).content, "Invented local briefing.");
+  assert.deepEqual(lines(ollamaLog).map(({ method, path }) => `${method} ${path}`),
+    ["POST /api/show", "GET /api/status", "POST /api/chat"]);
+
+  const f = await client({ sid: run.sessionId });
+  for (const engine of ["claude", "ollama"]) {
+    await f.send({ type: "prompt", content: "What is in the briefing?", userMessageId: `u-${engine}`, assistantMessageId: `a-${engine}`, engine });
+    const error = await f.waitFor(isTerminal(`a-${engine}`), "refused local follow-up");
+    assert.equal(error.type, "error");
+    assert.equal(error.turnStatus, "not_started");
+    assert.match(error.message, /Rückfragen zu lokal gebundenen Briefing-Chats/);
+  }
+  assert.equal(f.frames.some((x) => x.type === "started"), false);
+  assert.equal(lines(ollamaLog).length, 3, "no Ollama request for either question");
+  assert.equal(lines(fakeLog).length, claudeBefore, "no Claude turn for the briefing or either question");
+  const after = (await c.call("GET", `/api/sessions/${run.sessionId}/messages`)).body.messages;
+  assert.deepEqual(after, original);
+  await f.close(); await c.close(); await stopBridge();
 });

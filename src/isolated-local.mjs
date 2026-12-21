@@ -1,5 +1,5 @@
 // One run of a model on this machine (Ollama), for automations with
-// `"engine": "local"` and for follow-up questions in the chats they create.
+// `"engine": "local"`.
 // The text holds other people's mail, calendar and CRM entries; with this
 // engine it does not leave the machine:
 //
@@ -7,7 +7,8 @@
 //     environment variable are ignored on purpose: the service may be moved
 //     for ordinary chats, never for this one;
 //   - before any text is sent, the service must describe an on-device model
-//     with sufficient context and confirm that cloud processing is disabled;
+//     with sufficient context and confirm that cloud processing is disabled
+//     on the same connection that will carry the prompt;
 //   - nothing falls back to another engine. If this fails, the run fails.
 //
 // Same contract as runIsolatedClaude (isolated-claude.mjs): no tools, resolves
@@ -18,18 +19,23 @@ import { json } from "node:stream/consumers";
 import { MAX_ANSWER_CHARS, SUMMARIZE_DEADLINE_MS } from "./isolated-claude.mjs";
 
 export const LOCAL_ORIGIN = "http://127.0.0.1:11434";
-// A dedicated agent bypasses the global agent and fetch's proxy settings.
-const localAgent = new Agent();
-
-export function requestLocal(url, { method, signal, headers, body }) {
+export function requestLocal(url, { method, signal, headers, body, agent = new Agent(), acceptSocket }) {
   if (new URL(url).origin !== LOCAL_ORIGIN) throw new Error("Ollama requests must use the fixed loopback origin");
   return new Promise((resolve, reject) => {
     const req = request(url, {
-      method, signal, agent: localAgent,
+      method, signal, agent,
       headers: body === undefined ? headers : { ...headers, "content-length": Buffer.byteLength(body) },
     }, (res) => resolve({ status: res.statusCode, body: res, json: () => json(res) }));
     req.on("error", reject);
-    req.end(body);
+    if (!acceptSocket) { req.end(body); return; }
+    // Wait for the agent to assign the socket before handing Node any data.
+    req.once("socket", (socket) => {
+      if (socket.destroyed || !acceptSocket(socket)) {
+        req.destroy(new RunError("local_unavailable", "connection_changed"));
+      } else {
+        req.end(body);
+      }
+    });
   });
 }
 
@@ -69,23 +75,27 @@ export async function runIsolatedLocal({ model, input, deadlineMs = SUMMARIZE_DE
   onText = null, register = null, fetchFn = requestLocal, now = Date.now }) {
   const started = now();
   const ac = new AbortController();
+  // The agent bypasses proxy settings and is private to this run.
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  let checkedSocket;
+  const acceptSocket = (socket) => (checkedSocket ??= socket) === socket;
   // Why the run was aborted; the first reason stays.
   let aborted = null;
   const abort = (cls) => { if (!aborted) { aborted = cls; ac.abort(); } };
   const handle = { stop: () => abort("stopped"), killNow: () => abort("stopped") };
   const deadline = setTimeout(() => abort("summarize_timeout"), deadlineMs);
-  register?.(handle, true);
 
   const post = (path, body, signal) => fetchFn(LOCAL_ORIGIN + path, {
-    method: "POST", redirect: "error", signal, headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    method: "POST", redirect: "error", signal, agent, acceptSocket, headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });
-  const get = (path, signal) => fetchFn(LOCAL_ORIGIN + path, { method: "GET", redirect: "error", signal });
+  const get = (path, signal) => fetchFn(LOCAL_ORIGIN + path, { method: "GET", redirect: "error", signal, agent, acceptSocket });
 
   let text = "";
   let usage = null;
   let errorClass = null;
   let problems = [];
   try {
+    register?.(handle, true);
     if (!isLocalModelName(model)) throw new RunError("local_unavailable", "not_local");
     const numCtx = contextFor(Buffer.byteLength(input));
     if (numCtx === null) throw new RunError("summarize_failed", "input_too_long");
@@ -99,7 +109,10 @@ export async function runIsolatedLocal({ model, input, deadlineMs = SUMMARIZE_DE
         messages: [{ role: "user", content: input }],
         options: { temperature: 0.2, num_ctx: numCtx, num_predict: MAX_OUTPUT_TOKENS },
       }, ac.signal);
-    } catch { throw new RunError("local_unavailable", "unreachable"); }
+    } catch (e) {
+      if (e instanceof RunError) throw e;
+      throw new RunError("local_unavailable", "unreachable");
+    }
     if (res.status !== 200 || !res.body) throw new RunError("local_unavailable", "refused");
     const end = await readAnswer(res.body, (delta) => {
       if (text.length + delta.length > maxChars) throw new RunError("summarize_failed", "answer_too_long");
@@ -120,6 +133,7 @@ export async function runIsolatedLocal({ model, input, deadlineMs = SUMMARIZE_DE
     text = ""; usage = null;
   } finally {
     clearTimeout(deadline);
+    agent.destroy();
     register?.(handle, false);
   }
   if (!errorClass) onText?.(text);
@@ -149,7 +163,10 @@ async function checkCloudDisabled(get, signal) {
   try {
     const res = await get("/api/status", AbortSignal.any([signal, AbortSignal.timeout(CHECK_TIMEOUT_MS)]));
     if (res.status === 200 && (await res.json())?.cloud?.disabled === true) return;
-  } catch { /* Missing or unverifiable status is treated like enabled cloud. */ }
+  } catch (e) {
+    if (e instanceof RunError) throw e;
+    // Missing or unverifiable status is treated like enabled cloud.
+  }
   throw new RunError("local_unavailable", "cloud_not_disabled");
 }
 

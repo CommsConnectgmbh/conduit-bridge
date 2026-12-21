@@ -232,7 +232,7 @@ const Q = {
   `),
   hasClaudeScheduleTurn: db.prepare(`
     SELECT 1 FROM messages WHERE session_id = ? AND role = 'assistant'
-      AND engine = 'claude' AND origin = 'schedule' AND length(trim(content)) > 0
+      AND engine = 'claude' AND origin = 'schedule' AND length(trim(content, char(32, 9, 10, 11, 12, 13, 160))) > 0
     LIMIT 1
   `),
   sessionOrigin: db.prepare(`SELECT origin, automation_id FROM sessions WHERE id = ?`),

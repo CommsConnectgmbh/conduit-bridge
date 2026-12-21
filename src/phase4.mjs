@@ -65,6 +65,10 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
   let vapid = { keys: null, reason: "not_configured" };
   const lastPushTest = new Map();
 
+  const localSetting = process.env.CONDUIT_LOCAL_BRIEFING !== undefined;
+  const localHistoryKey = "automation.local.history";
+  const localKey = (owner, id) => "automation.local.owner:" + JSON.stringify([owner, id]);
+
   const automations = createAutomations({
     db, emergency, log, localEnabled,
     configPath: join(dbDir, "automations.json"),
@@ -74,9 +78,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
       capacity: () => activeTurns() + summarizing < maxTurns,
       summarize,
       todos,
-      // 3.9.0: the briefing set up in the app, and the app's connections as
-      // extra sources of every briefing.
-      builtinConfig: connections ? () => connections.builtinConfig(ownerEmail()) : null,
+      builtinConfig: connections ? builtinConfig : null,
       extraSources: connections ? (o) => connections.extraSources(o) : null,
       connectionsOwner: () => ownerEmail(),
       push: pushToOwner,
@@ -90,16 +92,31 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     },
   });
 
+  // Preserve evidence left by earlier local-briefing builds before those
+  // chats or runs can be removed. The marker also survives config changes.
+  if (localSetting || (kvGet(localHistoryKey) !== "1" && db.prepare(`SELECT
+    EXISTS (SELECT 1 FROM bridge_kv WHERE key GLOB 'automation.local.owner:*')
+    OR EXISTS (SELECT 1 FROM sessions WHERE origin = 'schedule' AND (schedule_local_model IS NOT NULL OR engine = 'local'))
+    OR EXISTS (SELECT 1 FROM automation_runs WHERE engine = 'local' OR local_model IS NOT NULL) AS seen`).get().seen === 1)) {
+    kvSet(localHistoryKey, "1");
+  }
+
+  function builtinConfig() {
+    // The app configuration always uses Claude, including its connectors.
+    if (kvGet(localHistoryKey) === "1") return null;
+    return connections.builtinConfig(ownerEmail());
+  }
+
   // While a run is under way after the app switched its briefing off, this is
   // still the config that run started with (automations.mjs _config).
   function config() { return automations._config(); }
 
-  const localKey = (owner, id) => "automation.local.owner:" + JSON.stringify([owner, id]);
   /** Save the local choice in each chat before replacing a remembered config. */
   function noteEngines() {
     const st = automations.status();
     if (!st.enabled || st.source !== "file") return;
     const { owner, automations: entries } = config();
+    if (entries.some((a) => a.engine === "local")) kvSet(localHistoryKey, "1");
     for (const a of entries) {
       const key = localKey(owner, a.id);
       const previous = kvGet(key);
@@ -125,11 +142,11 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     });
     if (choice.engine === "local") {
       pinScheduleChat(sid, choice.model);
-      if (!localEnabled) return { engine: null, reason: "local_disabled" };
+      return { engine: null, reason: "local_follow_up" };
     }
     // An old chat can have been created just before a crash, without a model
     // recorded anywhere. Allow Claude only with evidence of a Claude turn.
-    if (choice.engine === "claude" && !hasClaudeScheduleTurn(sid)) return { engine: null, reason: "config" };
+    if (choice.engine === "claude" && !hasClaudeScheduleTurn(sid)) return { engine: null, reason: "claude_origin" };
     return choice;
   }
 

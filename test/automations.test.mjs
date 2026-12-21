@@ -698,3 +698,18 @@ ptest("a local retry keeps its engine and model after restart and config reset",
   assert.deepEqual(collectors, [true, true]);
   assert.equal(restarted.status().automations[0].lastRun.state, "done");
 });
+
+ptest("a failed local summarization only sends the app status notification", async () => {
+  const s = setup({
+    extra: { engine: "local", localModel: "invented:1b", windowHours: 1 },
+    clock: { t: zonedTime("2026-11-24", 7, 55, TZ) },
+    summarize: async () => ({ ok: false, errorClass: "summarize_failed", text: "" }),
+  });
+  await s.auto.tick();
+  const run = s.auto.status().automations[0].lastRun;
+  assert.equal(run.state, "failed");
+  assert.equal(run.summary, null);
+  assert.deepEqual(run.delivery, { telegram: "off", push: "sent" });
+  assert.equal(s.delivered().length, 0);
+  assert.equal(s.calls.push.length, 1);
+});

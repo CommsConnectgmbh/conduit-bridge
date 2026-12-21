@@ -5,6 +5,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
+import { DatabaseSync } from "node:sqlite";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAutomations } from "../src/automations.mjs";
 import { promisify } from "node:util";
 import { contextFor, isLocalModelName, runIsolatedLocal } from "../src/isolated-local.mjs";
 import { followUpEngine } from "../src/schedule-engine.mjs";
@@ -149,13 +154,13 @@ test("stop and deadline end the request and keep nothing", async () => {
   failed(early, "stopped", "aborted"); assert.equal(sent(early), false);
 });
 
-test("follow-up questions: local once local was involved, Claude only when that is certain", () => {
+test("local provenance takes precedence, including an unnamed local model", () => {
   const local = { engine: "local", localModel: "new:1b" }, claude = { engine: "claude", localModel: null };
   const L = (model) => ({ engine: "local", model }), C = { engine: "claude" };
   for (const [input, want] of [
     [{}, C], [{ automation: claude }, C], [{ automation: local }, L("new:1b")],
     [{ localUsed: "old:1b", automation: claude }, L("old:1b")], [{ localUsed: "old:1b", rejected: true }, L("old:1b")],
-    [{ localUsed: "", remembered: "r:1b" }, L("r:1b")], [{ localUsed: "" }, { engine: null, reason: "model" }],
+    [{ localUsed: "", remembered: "r:1b" }, L("r:1b")], [{ localUsed: "" }, L("")], [{ pinned: "", automation: claude }, L("")],
     [{ remembered: "r:1b" }, L("r:1b")], [{ remembered: "r:1b", rejected: true }, L("r:1b")],
     [{ rejected: true }, { engine: null, reason: "config" }],
   ]) assert.deepEqual(followUpEngine(input), want, JSON.stringify(input));
@@ -229,7 +234,8 @@ test("Node's environment proxy sees no requests from the local engine", async (t
     const connect = Socket.prototype.connect;
     Socket.prototype.connect = function (args, ...rest) {
       // Keep production's fixed port while giving this test its own socket.
-      if (Array.isArray(args) && Number(args[0].port) === 11434) args[0].port = ${ollama.address().port};
+      // A copy: the agent names its pooled sockets after the original options.
+      if (Array.isArray(args) && Number(args[0].port) === 11434) args[0] = { ...args[0], port: ${ollama.address().port} };
       return connect.call(this, args, ...rest);
     };
     const { runIsolatedLocal } = await import(${JSON.stringify(localModule)});
@@ -257,3 +263,150 @@ test("the local engine dials loopback directly with the Node environment proxy e
   `);
   assert.deepEqual(JSON.parse(stdout), [11434]);
 });
+
+async function loopback(t, { show = SHOW, closeAfterStatus = false, chat }) {
+  const calls = [];
+  const connections = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    calls.push({ path: req.url, socket: req.socket, body: Buffer.concat(chunks).toString() });
+    if (req.url === "/api/show") return res.end(JSON.stringify(show));
+    if (req.url === "/api/status") {
+      const first = req.socket === connections[0].socket;
+      if (closeAfterStatus && first) res.setHeader("Connection", "close");
+      return res.end(JSON.stringify(closeAfterStatus && !first ? { cloud: { disabled: false } } : CLOUD_OFF));
+    }
+    chat(req, res);
+  });
+  server.on("connection", (socket) => {
+    const entry = { socket, bytes: 0 };
+    entry.closed = new Promise((resolve) => socket.once("close", resolve));
+    socket.on("data", (chunk) => { entry.bytes += chunk.length; });
+    connections.push(entry);
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+  } catch (e) {
+    if (e.code === "EPERM" || e.code === "EACCES") { t.skip("loopback listen is denied"); return null; }
+    throw e;
+  }
+  // Redirect only the fixed Ollama port to the test's ephemeral listener.
+  const { Socket } = await import("node:net");
+  const connect = Socket.prototype.connect;
+  Socket.prototype.connect = function (args, ...rest) {
+    // A copy: the agent names its pooled sockets after the original options.
+    if (Array.isArray(args) && Number(args[0].port) === 11434) args[0] = { ...args[0], port: server.address().port };
+    return connect.call(this, args, ...rest);
+  };
+  t.after(() => {
+    Socket.prototype.connect = connect;
+    server.closeAllConnections();
+    server.close();
+  });
+  return { calls, connections };
+}
+
+test("Ollama receives both checks and the briefing over one TCP connection", { timeout: 5000 }, async (t) => {
+  const server = await loopback(t, { chat: (_req, res) => res.end(JSON.stringify({ ...END, message: { content: "Fiktiv" } })) });
+  if (!server) return;
+  const r = await runIsolatedLocal({ model: "invented:1b", input: SECRET });
+  assert.equal(r.text, "Fiktiv");
+  assert.deepEqual(server.calls.map(({ path }) => path), ["/api/show", "/api/status", "/api/chat"]);
+  assert.equal(server.connections.length, 1);
+  assert.ok(server.calls.every(({ socket }) => socket === server.connections[0].socket));
+  assert.equal(JSON.parse(server.calls[2].body).messages[0].content, SECRET);
+  await server.connections[0].closed;
+});
+
+test("after a service closes the checked socket, the replacement receives no HTTP bytes", { timeout: 5000 }, async (t) => {
+  const server = await loopback(t, { closeAfterStatus: true, chat: (_req, res) => res.end() });
+  if (!server) return;
+  const r = await runIsolatedLocal({ model: "invented:1b", input: SECRET });
+  assert.equal(r.errorClass, "local_unavailable");
+  assert.deepEqual(r.problems, ["connection_changed"]);
+  assert.equal(r.text, "");
+  await server.connections[0].closed;
+  assert.deepEqual(server.calls.map(({ path }) => path), ["/api/show", "/api/status"]);
+  assert.ok(server.connections.length <= 2, "one replacement at most, with no retry");
+  assert.ok(server.connections.slice(1).every(({ bytes }) => bytes === 0));
+});
+
+for (const errorClass of ["stopped", "summarize_timeout"]) {
+  test(`a live stream closes at the server on ${errorClass} and keeps no text`, { timeout: 5000 }, async (t) => {
+    let stop;
+    let streaming = false;
+    const server = await loopback(t, { chat: (_req, res) => {
+      res.write(JSON.stringify(say("partial")) + "\n", () => {
+        streaming = true;
+        if (errorClass === "stopped") stop();
+      });
+    } });
+    if (!server) return;
+    const seen = [];
+    const r = await runIsolatedLocal({ model: "invented:1b", input: SECRET, deadlineMs: 1000,
+      register: (h, on) => { if (on) stop = h.stop; }, onText: (s) => seen.push(s) });
+    assert.equal(streaming, true);
+    failed({ ...r, seen }, errorClass, "aborted");
+    await server.connections[0].closed;
+  });
+}
+
+test("remote_model in the loopback model information prevents a chat request", { timeout: 5000 }, async (t) => {
+  const server = await loopback(t, { show: { ...SHOW, remote_model: "invented:remote" }, chat: (_req, res) => res.end() });
+  if (!server) return;
+  const r = await runIsolatedLocal({ model: "invented:1b", input: SECRET });
+  assert.deepEqual(r.problems, ["not_local"]);
+  assert.deepEqual(server.calls.map(({ path }) => path), ["/api/show"]);
+  await server.connections[0].closed;
+});
+
+for (const [description, chat, problem] of [
+  ["a dropped connection", (req, res) => {
+    res.write(JSON.stringify(say("partial")) + "\n", () => setTimeout(() => req.socket.destroy(), 50));
+  }, "broken_stream"],
+  ["an empty answer", (_req, res) => res.end(JSON.stringify(END) + "\n"), "empty"],
+]) {
+  test(`a scheduled run with ${description} fails and never starts deliver`, { skip: process.platform === "win32", timeout: 5000 }, async (t) => {
+    const server = await loopback(t, { chat });
+    if (!server) return;
+    const dir = mkdtempSync(join(tmpdir(), "conduit-local-deliver-"));
+    const db = new DatabaseSync(":memory:");
+    t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+    const owner = "owner@example.test";
+    const configPath = join(dir, "automations.json");
+    const deliver = join(dir, "deliver");
+    const marker = join(dir, "delivered");
+    writeFileSync(deliver, `#!/bin/sh\ntouch "${marker}"\n`, { mode: 0o700 });
+    writeFileSync(configPath, JSON.stringify({
+      version: 1, owner, tz: "UTC", automations: [{
+        id: "briefing", title: "Test", schedule: { time: "07:00", days: [1] }, prompt: SECRET,
+        engine: "local", localModel: "invented:1b", deliver: [deliver], windowHours: 1,
+      }],
+    }), { mode: 0o600 });
+
+    const now = Date.parse("2026-12-21T07:55:00Z");
+    let result;
+    const auto = createAutomations({ db, configPath, workDir: dir, now: () => now, deps: {
+      knownOwners: () => [owner], capacity: () => true,
+      summarize: async ({ prompt, automation }) => {
+        assert.equal(automation.engine, "local");
+        result = await runIsolatedLocal({ model: automation.localModel, input: prompt, deadlineMs: 2000 });
+        return result;
+      },
+    } });
+    auto.reload();
+    await auto.tick();
+    assert.deepEqual(result.problems, [problem]);
+    assert.equal(result.text, "");
+    const run = auto.status().automations[0].lastRun;
+    assert.equal(run.state, "failed");
+    assert.equal(run.errorClass, "summarize_failed");
+    assert.equal(run.summary, null);
+    assert.equal(existsSync(marker), false);
+    await server.connections[0].closed;
+  });
+}

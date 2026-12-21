@@ -351,6 +351,9 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
 
   async function notifyFailure(a, r, cls) {
     if (disabledEngine(r)) return;
+    // A failed or late local run has no confirmed briefing to give to the
+    // external command. The app can still receive a status notification.
+    if (r.engine === "local") a = { ...a, deliver: null };
     const late = cls === "late";
     if (late ? (r.lateSent || r.noticeSent) : r.noticeSent) return;
     if (stopped()) {

@@ -3,7 +3,7 @@
 // POSIX only: the stand-in for Claude is a shebang script.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runIsolatedLocal } from "../src/isolated-local.mjs";
@@ -13,6 +13,8 @@ const ME = "owner@example.com";
 const OTHER = "other@example.com";
 let dir, dbm, createPhase4, p4, marker;
 const asked = [], runs = [], requests = [];
+const localRefusal = { engine: null, reason: "local_follow_up" };
+const unknownOrigin = { engine: null, reason: "claude_origin" };
 let cloudStatus = { cloud: { disabled: true } };
 
 async function fakeOllama(url, { method, body }) {
@@ -77,7 +79,7 @@ test("a local briefing: text to the local model, recorded as local, connectors t
   assert.deepEqual({ ...m }, { engine: "local", model: "gemma4:12b", content: "Kurz.\n---\nLang." });
   assert.equal(dbm.lastLocalModel(row.session_id), "gemma4:12b");
   assert.equal(dbm.lastLocalModel("unknown"), null);
-  assert.deepEqual(p4.followUp(row.session_id, "briefing"), { engine: "local", model: "gemma4:12b" });
+  assert.deepEqual(p4.followUp(row.session_id, "briefing"), localRefusal);
   assert.deepEqual(requests.map(({ method, pathname }) => [method, pathname]),
     [["POST", "/api/show"], ["GET", "/api/status"], ["POST", "/api/chat"]]);
   assert.equal(existsSync(marker), false, "Claude was not started");
@@ -106,7 +108,6 @@ test("old chats without assistant messages stay local after config changes", { s
   const id = "briefing";
   const legacy = "legacy-local-chat";
   const current = "new-local-chat";
-  const local = { engine: "local", model: "gemma4:12b" };
 
   // Before the engine was stored on the chat, only its automation's setting
   // identified the model if the run stopped before creating an assistant row.
@@ -118,22 +119,52 @@ test("old chats without assistant messages stay local after config changes", { s
   set(JSON.stringify({ ...good, automations: [claude] }));
   dbm.createScheduleSession("legacy-without-answer", ME, "Old briefing", id);
   dbm.insertUserMessage("legacy-without-answer", "unanswered-user", "Erfundener Termin");
-  assert.deepEqual(p4.followUp("legacy-without-answer", id), { engine: null, reason: "config" });
+  assert.deepEqual(p4.followUp("legacy-without-answer", id), unknownOrigin);
   dbm.insertAssistantPlaceholder("legacy-without-answer", "empty-answer", "unanswered-user", "test-claude", "interrupted", "claude");
   dbm.setTurnOrigin("legacy-without-answer", "empty-answer", "schedule", "scheduled");
-  assert.deepEqual(p4.followUp("legacy-without-answer", id), { engine: null, reason: "config" });
-  assert.deepEqual(p4.followUp(legacy, id), local);
-  assert.deepEqual(p4.followUp(current, id), { engine: "local", model: "new-test:1b" });
+  assert.deepEqual(p4.followUp("legacy-without-answer", id), unknownOrigin);
+  assert.deepEqual(p4.followUp(legacy, id), localRefusal);
+  assert.deepEqual(p4.followUp(current, id), localRefusal);
 
   set(JSON.stringify({ ...good, automations: [{ ...good.automations[0], localModel: "changed-test:2b" }] }));
+  const unbound = "old-claude-chat";
+  const neverLocal = "never-local";
+  dbm.createScheduleSession(unbound, ME, "Old Claude briefing", neverLocal);
+  dbm.insertAssistantPlaceholder(unbound, "saved-answer", null, "test-claude", "ok", "claude");
+  dbm.setTurnOrigin(unbound, "saved-answer", "schedule", "scheduled");
+  dbm.appendAssistant("saved-answer", "Invented Claude answer", unbound);
+  assert.equal(dbm.scheduleLocalModel(unbound), null);
+  assert.deepEqual(p4.followUp(unbound, neverLocal), { engine: "claude" });
+
   set("{ broken");
-  assert.deepEqual(p4.followUp(legacy, id), local);
-  assert.deepEqual(p4.followUp("other-chat", "never-seen"), { engine: null, reason: "config" });
+  const checkRefusals = () => {
+    assert.deepEqual(p4.followUp(unbound, neverLocal), { engine: null, reason: "config" });
+    assert.deepEqual(p4.followUp(legacy, id), localRefusal);
+    assert.equal(existsSync(marker), false, "Claude was not started");
+  };
+  checkRefusals();
+
+  // A mode-000 file is unreadable to the running bridge's user. A root
+  // test runner can still read it, so use an unresolvable path in that case.
+  writeFileSync(file, JSON.stringify(good));
+  if (process.getuid() === 0) {
+    rmSync(file);
+    symlinkSync(file, file);
+  } else {
+    chmodSync(file, 0o000);
+  }
+  p4.reload();
+  checkRefusals();
+  rmSync(file);
+  symlinkSync(join(dir, "missing.json"), file);
+  p4.reload();
+  checkRefusals();
+  rmSync(file);
   set(JSON.stringify({ ...good, automations: [{ ...good.automations[0], id: "renamed" }] }));
-  assert.deepEqual(p4.followUp(legacy, id), local);
+  assert.deepEqual(p4.followUp(legacy, id), localRefusal);
   rmSync(file); p4.reload();
-  assert.deepEqual(p4.followUp(legacy, id), local);
-  assert.deepEqual(p4.followUp(current, id), { engine: "local", model: "new-test:1b" });
+  assert.deepEqual(p4.followUp(legacy, id), localRefusal);
+  assert.deepEqual(p4.followUp(current, id), localRefusal);
 });
 
 test("the same automation ID in two accounts keeps separate bindings across removal and restart", { skip: !POSIX }, () => {
@@ -161,24 +192,25 @@ test("the same automation ID in two accounts keeps separate bindings across remo
   restart(ME);
   assert.equal(dbm.scheduleLocalModel("old-a"), modelA);
   assert.equal(dbm.scheduleLocalModel("old-b"), null);
-  assert.deepEqual(p4.followUp("old-b", id), { engine: null, reason: "config" });
+  assert.deepEqual(p4.followUp("old-b", id), unknownOrigin);
 
   configure(OTHER, modelB);
   restart(OTHER);
   assert.equal(dbm.scheduleLocalModel("old-b"), modelB);
   dbm.createScheduleSession("late-a", ME, "Late A", id);
-  assert.deepEqual(p4.followUp("late-a", id), { engine: "local", model: modelA });
-  assert.deepEqual(p4.followUp("old-a", id), { engine: "local", model: modelA });
+  assert.deepEqual(p4.followUp("late-a", id), localRefusal);
+  assert.deepEqual(p4.followUp("old-a", id), localRefusal);
+  assert.equal(dbm.scheduleLocalModel("late-a"), modelA);
 
   rmSync(file);
   p4.reload();
-  assert.deepEqual(p4.followUp("old-b", id), { engine: "local", model: modelB });
+  assert.deepEqual(p4.followUp("old-b", id), localRefusal);
   restart(OTHER);
   dbm.createScheduleSession("removed-a", ME, "Removed A", id);
   dbm.createScheduleSession("removed-b", OTHER, "Removed B", id);
-  assert.deepEqual(p4.followUp("removed-a", id), { engine: "local", model: modelA });
-  assert.deepEqual(p4.followUp("removed-b", id), { engine: "local", model: modelB });
-  assert.deepEqual(p4.followUp("old-b", id), { engine: "local", model: modelB });
+  assert.deepEqual(p4.followUp("removed-a", id), localRefusal);
+  assert.deepEqual(p4.followUp("removed-b", id), localRefusal);
+  assert.deepEqual(p4.followUp("old-b", id), localRefusal);
   assert.equal(existsSync(marker), false);
 });
 
@@ -187,8 +219,20 @@ test("switching local briefing off keeps the chat binding and refuses questions"
   p4 = startPhase4(ME, false);
   dbm.createScheduleSession("disabled-local-chat", ME, "Old local", "removed", "local", "test-local:1b");
   dbm.createScheduleSession("unclassified-chat", ME, "Unknown engine", "removed");
-  assert.deepEqual(p4.followUp("disabled-local-chat", "removed"), { engine: null, reason: "local_disabled" });
-  assert.deepEqual(p4.followUp("unclassified-chat", "removed"), { engine: null, reason: "config" });
+  assert.deepEqual(p4.followUp("disabled-local-chat", "removed"), localRefusal);
+  assert.deepEqual(p4.followUp("unclassified-chat", "removed"), unknownOrigin);
   assert.equal(dbm.scheduleLocalModel("disabled-local-chat"), "test-local:1b");
   assert.equal(existsSync(marker), false);
+});
+
+test("Claude provenance requires actual answer text", { skip: !POSIX }, () => {
+  for (const [i, content] of ["", " ", "\t", "\n", " \t\n\v\f\r\u00a0  ", "\u00a0 Antwort \n"].entries()) {
+    const sid = `whitespace-${i}`;
+    const aid = `whitespace-answer-${i}`;
+    dbm.createScheduleSession(sid, ME, "Claude provenance", "provenance");
+    dbm.insertAssistantPlaceholder(sid, aid, null, "test-claude", "ok", "claude");
+    dbm.setTurnOrigin(sid, aid, "schedule", "scheduled");
+    dbm.appendAssistant(aid, content, sid);
+    assert.equal(dbm.hasClaudeScheduleTurn(sid), !!content.trim(), JSON.stringify(content));
+  }
 });
