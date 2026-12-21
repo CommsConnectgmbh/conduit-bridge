@@ -1,0 +1,88 @@
+name: rerun probe
+
+# Test only: how "rerun failed jobs" treats a build, its artifact and a later failing job.
+# Publishes nothing. No releases, no tags, no secrets.
+on:
+  push:
+    branches: [probe/rerun-failed-jobs]
+
+permissions:
+  contents: read
+
+jobs:
+  # chain 1: the archive job fails on the first attempt
+  build-1:
+    runs-on: ubuntu-latest
+    outputs:
+      id: ${{ steps.up.outputs.artifact-id }}
+      sha: ${{ steps.pkg.outputs.sha }}
+    steps:
+      - id: pkg
+        run: |
+          head -c 4096 /dev/urandom > package.bin
+          echo "sha=$(sha256sum package.bin | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - id: up
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-1
+          path: package.bin
+      - run: head -c 4096 /dev/urandom > other.bin
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-1-similar
+          path: other.bin
+      - name: Store call (dummy)
+        run: echo "STORE-CALL chain=1 attempt=$GITHUB_RUN_ATTEMPT sha256=${{ steps.pkg.outputs.sha }}"
+  archive-1:
+    needs: build-1
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build-1.outputs.id }}
+          merge-multiple: true
+      - run: |
+          echo "${{ needs.build-1.outputs.sha }}  package.bin" | sha256sum -c -
+          echo "ARCHIVE chain=1 attempt=$GITHUB_RUN_ATTEMPT artifact=${{ needs.build-1.outputs.id }}"
+          [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]
+  publish-1:
+    needs: [build-1, archive-1]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "PUBLISH chain=1 attempt=$GITHUB_RUN_ATTEMPT sha256=${{ needs.build-1.outputs.sha }}"
+
+  # chain 2: archive succeeds, the publish job fails on the first attempt
+  build-2:
+    runs-on: ubuntu-latest
+    outputs:
+      id: ${{ steps.up.outputs.artifact-id }}
+      sha: ${{ steps.pkg.outputs.sha }}
+    steps:
+      - id: pkg
+        run: |
+          head -c 4096 /dev/urandom > package.bin
+          echo "sha=$(sha256sum package.bin | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - id: up
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-2
+          path: package.bin
+      - name: Store call (dummy)
+        run: echo "STORE-CALL chain=2 attempt=$GITHUB_RUN_ATTEMPT sha256=${{ steps.pkg.outputs.sha }}"
+  archive-2:
+    needs: build-2
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "ARCHIVE chain=2 attempt=$GITHUB_RUN_ATTEMPT artifact=${{ needs.build-2.outputs.id }}"
+  publish-2:
+    needs: [build-2, archive-2]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build-2.outputs.id }}
+          merge-multiple: true
+      - run: |
+          echo "${{ needs.build-2.outputs.sha }}  package.bin" | sha256sum -c -
+          echo "PUBLISH chain=2 attempt=$GITHUB_RUN_ATTEMPT artifact=${{ needs.build-2.outputs.id }}"
+          [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]
