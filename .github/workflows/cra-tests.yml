@@ -22,6 +22,9 @@ jobs:
       - name: Archive a release and verify it
         run: |
           set -euo pipefail
+          echo KEY=probe > src/.env
+          if scripts/cra/archive-release.sh "$RUNNER_TEMP/dirty"; then exit 1; else echo "ignored file refused"; fi
+          rm src/.env
           scripts/cra/archive-release.sh "$RUNNER_TEMP/archive"
           cd "$RUNNER_TEMP/archive"
           sha256sum -c SHA256SUMS
