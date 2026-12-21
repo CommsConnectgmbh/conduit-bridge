@@ -32,5 +32,8 @@ test("Scout reservation requires a configured or locally paired owner", async ()
     pair("c",email,"localhost");
     assert.equal(reserveScoutSession("ambiguous","local-principal","account",{ email:ownerEmail }),false);
     assert.equal(kvGet("scout.v1:ambiguous"),null);
-  } finally { rmSync(dir,{ recursive:true, force:true }); }
+  } finally {
+    // Windows keeps the open database file locked until the process ends.
+    try { rmSync(dir,{ recursive:true, force:true, maxRetries:10, retryDelay:200 }); } catch {}
+  }
 });
