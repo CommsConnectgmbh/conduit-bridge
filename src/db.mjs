@@ -145,6 +145,7 @@ for (const ddl of [
   // route writes it. NULL on rows from before 3.6 means live.
   "ALTER TABLE sessions ADD COLUMN origin TEXT",
   "ALTER TABLE sessions ADD COLUMN automation_id TEXT",
+  "ALTER TABLE sessions ADD COLUMN schedule_local_model TEXT",
   // Per task, written when it is accepted / ends, so the week view and the
   // proof "no scheduled run had rights" come from stored facts:
   //   origin   live | schedule
@@ -215,9 +216,21 @@ const Q = {
     FROM sessions WHERE user_email = ? AND origin = 'schedule' ORDER BY updated_at DESC LIMIT 30
   `),
   insertScheduleSession: db.prepare(`
-    INSERT INTO sessions (id, user_email, title, created_at, updated_at, engine, origin, automation_id)
-    VALUES (?, ?, ?, ?, ?, 'claude', 'schedule', ?)
+    INSERT INTO sessions (id, user_email, title, created_at, updated_at, engine, origin, automation_id, schedule_local_model)
+    VALUES (?, ?, ?, ?, ?, ?, 'schedule', ?, ?)
   `),
+  scheduleLocalModel: db.prepare(`SELECT schedule_local_model FROM sessions WHERE id = ? AND origin = 'schedule'`),
+  pinScheduleChats: db.prepare(`
+    UPDATE sessions SET schedule_local_model = COALESCE((
+      SELECT NULLIF(model, '') FROM messages WHERE session_id = sessions.id AND role = 'assistant' AND engine = 'local'
+      ORDER BY ts DESC, rowid DESC LIMIT 1
+    ), ?)
+    WHERE origin = 'schedule' AND automation_id = ? AND schedule_local_model IS NULL
+  `),
+  pinScheduleChat: db.prepare(`
+    UPDATE sessions SET schedule_local_model = ? WHERE id = ? AND origin = 'schedule' AND schedule_local_model IS NULL
+  `),
+  hasClaudeScheduleTurn: db.prepare(`SELECT 1 FROM messages WHERE session_id = ? AND role = 'assistant' AND engine = 'claude' AND origin = 'schedule' LIMIT 1`),
   sessionOrigin: db.prepare(`SELECT origin, automation_id FROM sessions WHERE id = ?`),
   setTurnOrigin: db.prepare(`UPDATE messages SET origin = ?, profile = ? WHERE id = ? AND session_id = ?`),
   setTurnEnd: db.prepare(`UPDATE messages SET end_kind = ?, tool_count = ? WHERE id = ? AND session_id = ?`),
@@ -490,9 +503,25 @@ export function listSessions(email) {
 // ── Conduit 2.0 phase 4: automation chats, task facts, push ────────────────
 
 /** A new chat for one scheduled run. origin is fixed here and never changes. */
-export function createScheduleSession(sid, email, title, automationId) {
+export function createScheduleSession(sid, email, title, automationId, engine = "claude", localModel = null) {
   const now = Date.now();
-  Q.insertScheduleSession.run(sid, email, title, now, now, automationId);
+  Q.insertScheduleSession.run(sid, email, title, now, now, engine, automationId, engine === "local" ? localModel || "" : null);
+}
+
+export function scheduleLocalModel(sid) {
+  return Q.scheduleLocalModel.get(sid)?.schedule_local_model ?? null;
+}
+
+export function pinScheduleChats(automationId, model) {
+  Q.pinScheduleChats.run(model, automationId);
+}
+
+export function pinScheduleChat(sid, model) {
+  Q.pinScheduleChat.run(model, sid);
+}
+
+export function hasClaudeScheduleTurn(sid) {
+  return !!Q.hasClaudeScheduleTurn.get(sid);
 }
 
 /** 'schedule' or 'live' for a session id (unknown ids: 'live'). */

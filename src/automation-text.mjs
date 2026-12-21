@@ -115,6 +115,8 @@ export const FAILURE_SUMMARY = {
   collect_failed: "Collecting the data failed, so no briefing was written.",
   collect_invalid: "The collected data was not in the expected format, so no briefing was written.",
   collect_too_large: "The collected data was too large, so no briefing was written.",
+  engine_unconfirmed: "The briefing was not written: its original AI engine is unknown or no longer permitted.",
+  answer_too_long: "The briefing was not written: the answer exceeded the local AI output limit.",
   summarize_failed: "The data was collected but writing the briefing failed.",
   summarize_timeout: "Writing the briefing took too long and was stopped.",
   local_unavailable: "The briefing was not written: the local AI model on this machine could not be used.",

@@ -4,6 +4,7 @@
 // question in it goes to Claude again. What cannot be known is refused.
 
 /**
+ * pinned:     local model recorded on the chat, or null if not pinned.
  * localUsed:  model of the chat's latest local answer ("" if its name was not
  *             recorded), or null when no answer in this chat was local.
  * automation: the automation as automations.json has it now, or null.
@@ -13,8 +14,9 @@
  * Returns { engine: "claude" }, { engine: "local", model } or
  * { engine: null, reason: "config" | "model" } when the question is refused.
  */
-export function followUpEngine({ localUsed = null, automation = null, remembered = null, rejected = false }) {
+export function followUpEngine({ pinned = null, localUsed = null, automation = null, remembered = null, rejected = false }) {
   const local = (model) => (model ? { engine: "local", model } : { engine: null, reason: "model" });
+  if (pinned !== null) return local(pinned);
   if (automation?.engine === "local") return local(automation.localModel);
   if (localUsed !== null) return local(localUsed || remembered);
   if (automation) return { engine: "claude" };

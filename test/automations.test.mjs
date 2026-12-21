@@ -35,7 +35,7 @@ const SOURCES_ALL_FAIL = JSON.stringify({ version: 1, sources: [
   { id: "mail", title: "Unread mail", status: "error", count: null, fetchedAt: "2026-11-24T06:00:01+01:00", text: "" },
 ] });
 
-function setup({ deliverBody = null, pushImpl: pushFn = null, collectBody = `cat <<'EOF'\n${SOURCES_OK}\nEOF`, deliver = true, push = true, extra = {}, summarize, emergency = { active: false }, capacity = () => true, clock } = {}) {
+function setup({ deliverBody = null, pushImpl: pushFn = null, collectBody = `cat <<'EOF'\n${SOURCES_OK}\nEOF`, deliver = true, push = true, extra = {}, summarize, emergency = { active: false }, capacity = () => true, extraSources, clock } = {}) {
   const dir = sandbox();
   const out = join(dir, "delivered.jsonl");
   const collect = script(dir, "collect", collectBody);
@@ -55,7 +55,7 @@ function setup({ deliverBody = null, pushImpl: pushFn = null, collectBody = `cat
     db, configPath, workDir: join(dir, "work"), emergency, now: () => time.t,
     deps: {
       knownOwners: () => [OWNER],
-      capacity,
+      capacity, extraSources, connectionsOwner: () => OWNER,
       summarize: summarize || (async (x) => { calls.summarize.push(x); return { ok: true, sessionId: "s1", messageId: "m1", text: "Short summary.\n---\nDetails here.", usage: { in: 100, out: 20 }, durationMs: 1234 }; }),
       push: pushFn || (async (x) => { calls.push.push(x); return "sent"; }),
     },
@@ -618,4 +618,30 @@ ptest("config: a file that cannot be reached is rejected, not taken for missing"
   writeFileSync(join(dir, "plain"), "x");
   assert.equal(loadAutomationsConfig(join(dir, "plain", "automations.json"), { knownOwners: [OWNER] }).reason, "invalid_config");
   assert.equal(loadAutomationsConfig(join(dir, "automations.json"), { knownOwners: [OWNER] }).reason, "not_configured");
+});
+
+ptest("a local retry keeps its engine and model after restart and config reset", async () => {
+  const attempts = [], collectors = [];
+  const s = setup({
+    extra: { engine: "local", localModel: "invented:1b" },
+    extraSources: async ({ localOnly }) => { collectors.push(localOnly); return []; },
+    summarize: async ({ automation, prompt }) => {
+      attempts.push([automation.engine, automation.localModel, prompt.includes("09:00 Dentist")]);
+      return attempts.length === 1 ? { ok: false, errorClass: "local_unavailable" } : { ok: true, text: "Summary." };
+    },
+  });
+  await s.auto.tick();
+  assert.equal(s.auto.status().automations[0].lastRun.state, "claimed");
+  const cfg = JSON.parse(readFileSync(s.configPath, "utf8"));
+  delete cfg.automations[0].engine;
+  delete cfg.automations[0].localModel;
+  writeFileSync(s.configPath, JSON.stringify(cfg));
+  s.time.t += RETRY_MS;
+  const restarted = s.make();
+  restarted.reload();
+  restarted.sweep();
+  await restarted.tick();
+  assert.deepEqual(attempts, [["local", "invented:1b", true], ["local", "invented:1b", true]]);
+  assert.deepEqual(collectors, [true, true]);
+  assert.equal(restarted.status().automations[0].lastRun.state, "done");
 });

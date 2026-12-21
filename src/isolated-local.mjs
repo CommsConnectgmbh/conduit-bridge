@@ -13,9 +13,25 @@
 // Same contract as runIsolatedClaude (isolated-claude.mjs): no tools, resolves
 // and never rejects, and a run that did not end cleanly keeps no text.
 
+import { Agent, request } from "node:http";
+import { json } from "node:stream/consumers";
 import { MAX_ANSWER_CHARS, SUMMARIZE_DEADLINE_MS } from "./isolated-claude.mjs";
 
 export const LOCAL_ORIGIN = "http://127.0.0.1:11434";
+// A dedicated agent bypasses the global agent and fetch's proxy settings.
+const localAgent = new Agent();
+
+function requestLocal(url, { method, signal, headers, body }) {
+  return new Promise((resolve, reject) => {
+    const req = request(url, {
+      method, signal, agent: localAgent,
+      headers: { ...headers, "content-length": Buffer.byteLength(body) },
+    }, (res) => resolve({ status: res.statusCode, body: res, json: () => json(res) }));
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
 const SHOW_TIMEOUT_MS = 10_000;
 const MAX_LINE_CHARS = 4 * 1024 * 1024;
 const MAX_OUTPUT_TOKENS = 6000;
@@ -49,7 +65,7 @@ class RunError extends Error {
  * errorClass ∈ null | "local_unavailable" | "summarize_timeout" | "summarize_failed" | "stopped".
  */
 export async function runIsolatedLocal({ model, input, deadlineMs = SUMMARIZE_DEADLINE_MS, maxChars = MAX_ANSWER_CHARS,
-  onText = null, register = null, fetchFn = fetch, now = Date.now }) {
+  onText = null, register = null, fetchFn = requestLocal, now = Date.now }) {
   const started = now();
   const ac = new AbortController();
   // Why the run was aborted; the first reason stays.
@@ -64,7 +80,6 @@ export async function runIsolatedLocal({ model, input, deadlineMs = SUMMARIZE_DE
   });
 
   let text = "";
-  let truncated = false;
   let usage = null;
   let errorClass = null;
   let problems = [];
@@ -76,19 +91,15 @@ export async function runIsolatedLocal({ model, input, deadlineMs = SUMMARIZE_DE
     ac.signal.throwIfAborted();
     let res;
     try {
-      // Streamed: Node gives up on a response without headers after 300 s, and
-      // reading a long input can take longer than that.
       res = await post("/api/chat", {
         model, stream: true, think: false, truncate: false, shift: false,
         messages: [{ role: "user", content: input }],
         options: { temperature: 0.2, num_ctx: numCtx, num_predict: MAX_OUTPUT_TOKENS },
       }, ac.signal);
     } catch { throw new RunError("local_unavailable", "unreachable"); }
-    if (!res.ok || !res.body) throw new RunError("local_unavailable", "refused");
+    if (res.status !== 200 || !res.body) throw new RunError("local_unavailable", "refused");
     const end = await readAnswer(res.body, (delta) => {
-      if (truncated) return;
-      const room = maxChars - text.length;
-      if (delta.length > room) { delta = delta.slice(0, room); truncated = true; }
+      if (text.length + delta.length > maxChars) throw new RunError("summarize_failed", "answer_too_long");
       text += delta;
     });
     const tin = end.prompt_eval_count, tout = end.eval_count;
@@ -103,13 +114,13 @@ export async function runIsolatedLocal({ model, input, deadlineMs = SUMMARIZE_DE
     problems = [aborted ? "aborted" : e instanceof RunError ? e.problem : "broken_stream"];
     // Closes the connection, which ends the computation in the service too.
     ac.abort();
-    text = ""; truncated = false; usage = null;
+    text = ""; usage = null;
   } finally {
     clearTimeout(deadline);
     register?.(handle, false);
   }
   if (!errorClass) onText?.(text);
-  return { ok: !errorClass, text, truncated, usage, durationMs: now() - started, errorClass, problems };
+  return { ok: !errorClass, text, truncated: false, usage, durationMs: now() - started, errorClass, problems };
 }
 
 /** The service must say that this model is stored and computed here. */
@@ -117,13 +128,17 @@ async function checkRunsHere(model, post, signal) {
   let info;
   try {
     const res = await post("/api/show", { model }, AbortSignal.any([signal, AbortSignal.timeout(SHOW_TIMEOUT_MS)]));
-    if (!res.ok) throw new Error("status");
+    if (res.status !== 200) throw new Error("status");
     info = await res.json();
   } catch { throw new RunError("local_unavailable", "unreachable"); }
-  if (!info || typeof info !== "object" || info.remote_model || info.remote_host || !info.details?.parameter_size
+  if (!info || typeof info !== "object" || isRemote(info) || !info.details?.parameter_size
     || !Array.isArray(info.capabilities) || !info.capabilities.includes("completion")) {
     throw new RunError("local_unavailable", "not_local");
   }
+}
+
+function isRemote(record) {
+  return Object.hasOwn(record, "remote_model") || Object.hasOwn(record, "remote_host");
 }
 
 /** Reads the NDJSON answer. Returns the final object, throws on anything else. */
@@ -132,11 +147,13 @@ async function readAnswer(body, addText) {
   let buf = "";
   let end = null;
   const feed = (line) => {
+    if (line.length > MAX_LINE_CHARS) throw new RunError("summarize_failed", "unreadable_output");
     if (!line.trim()) return;
     if (end) throw new RunError("summarize_failed", "output_after_end");
     let ev;
     try { ev = JSON.parse(line); } catch { throw new RunError("summarize_failed", "unreadable_output"); }
     if (!ev || typeof ev !== "object" || ev.error) throw new RunError("summarize_failed", "service_error");
+    if (isRemote(ev)) throw new RunError("local_unavailable", "not_local");
     // No tool was offered, so a call to one is not an answer.
     if (ev.message?.tool_calls?.length) throw new RunError("summarize_failed", "tool_call");
     if (typeof ev.message?.content === "string") addText(ev.message.content);

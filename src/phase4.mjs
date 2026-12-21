@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendAssistant, createScheduleSession, listMessages, insertAssistantPlaceholder, insertUserMessage, kvGet, kvSet, lastLocalModel, setMessageStatus,
-  setTurnEnd, setTurnOrigin, savePushSubscription, deletePushSubscription, deletePushEndpoint, pushSubscriptionsForDevice,
+  hasClaudeScheduleTurn, pinScheduleChat, pinScheduleChats, scheduleLocalModel, setTurnEnd, setTurnOrigin, savePushSubscription, deletePushSubscription, deletePushEndpoint, pushSubscriptionsForDevice,
   pushSubscriptionsForOwner, recordPushResult, turnsBetween, turnMetaSince,
 } from "./db.mjs";
 import { createAutomations } from "./automations.mjs";
@@ -95,26 +95,32 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
   function config() { return automations._config(); }
 
   const localKey = (id) => "automation.local:" + id;
-  /** Remember which automations are set to the local model, so that a broken
-   *  file or a removed entry does not open their chats to Claude. Only the
-   *  file can undo it, by naming the automation with Claude again. */
+  /** Save the local choice in each chat before replacing a remembered config. */
   function noteEngines() {
     const st = automations.status();
     if (!st.enabled || st.source !== "file") return;
     for (const a of config().automations) {
-      if (a.engine === "local") kvSet(localKey(a.id), a.localModel);
-      else if (kvGet(localKey(a.id))) kvSet(localKey(a.id), "");
+      const previous = kvGet(localKey(a.id));
+      const model = a.engine === "local" ? a.localModel : "";
+      if (previous || model) pinScheduleChats(a.id, previous || model);
+      if (previous || model) kvSet(localKey(a.id), model);
     }
   }
   /** Engine for a question in a chat of this automation (schedule-engine.mjs). */
   function followUp(sid, automationId) {
     const st = automations.status();
-    return followUpEngine({
+    const choice = followUpEngine({
+      pinned: scheduleLocalModel(sid),
       localUsed: lastLocalModel(sid),
       automation: st.source === "file" ? config()?.automations.find((a) => a.id === automationId) || null : null,
       remembered: kvGet(localKey(automationId)) || null,
       rejected: !st.enabled && st.reason !== "not_configured",
     });
+    if (choice.engine === "local") pinScheduleChat(sid, choice.model);
+    // An old chat can have been created just before a crash, without a model
+    // recorded anywhere. Allow Claude only with evidence of a Claude turn.
+    if (choice.engine === "claude" && !hasClaudeScheduleTurn(sid)) return { engine: null, reason: "config" };
+    return choice;
   }
 
   /** One scheduled run: its own chat (origin schedule), the model without tools. */
@@ -129,7 +135,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     const userId = randomUUID();
     const assistantId = randomUUID();
     const date = run.slotDate || localDate(Date.now(), cfg.tz);
-    createScheduleSession(sid, cfg.owner, `${automation.title} · ${date}`, automation.id);
+    createScheduleSession(sid, cfg.owner, `${automation.title} · ${date}`, automation.id, engine, model);
     insertUserMessage(sid, userId, `${automation.title} (${run.kind === "manual" ? "started by hand" : "scheduled"}, ${date})`);
     insertAssistantPlaceholder(sid, assistantId, userId, model, "running", engine);
     setTurnOrigin(sid, assistantId, "schedule", "scheduled");
@@ -146,7 +152,8 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     const text = split.text;
     if (r.ok && text) appendAssistant(assistantId, text + (r.truncated ? "\n\n[answer cut at the length limit]" : ""), sid);
     const ok = r.ok;
-    setMessageStatus(sid, assistantId, ok ? "ok" : "error", ok ? null : (FAILURE_SUMMARY[r.errorClass] || FAILURE_SUMMARY.summarize_failed));
+    const errorClass = local && !ok && r.problems?.includes("answer_too_long") ? "answer_too_long" : r.errorClass;
+    setMessageStatus(sid, assistantId, ok ? "ok" : "error", ok ? null : (FAILURE_SUMMARY[errorClass] || FAILURE_SUMMARY.summarize_failed));
     setTurnEnd(sid, assistantId, ok ? null : "agent_error", 0);
     if (r.errorClass === "profile_mismatch") log("error", "scheduled_profile_mismatch", { automation: automation.id, problems: r.problems });
     if (local && !ok && r.errorClass !== "stopped") log("warn", "local_briefing_failed", { automation: automation.id, cls: r.errorClass, problems: r.problems });
@@ -155,7 +162,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
       model, startedAt, chars: (r.text || "").length, steps: [], ts: Date.now(), origin: "schedule", profile: "scheduled",
     });
     // A cut answer may have lost part of the list: then keep the previous suggestions.
-    return { ok, errorClass: r.errorClass, sessionId: sid, messageId: assistantId, text, todos: ok && !r.truncated && split.found ? split.todos : null, usage: r.usage, durationMs: r.durationMs };
+    return { ok, errorClass, sessionId: sid, messageId: assistantId, text, todos: ok && !r.truncated && split.found ? split.todos : null, usage: r.usage, durationMs: r.durationMs };
   }
 
   async function pushOne(sub, payload, signal) {

@@ -49,6 +49,7 @@ test("a local briefing: text to the local model, recorded as local, connectors t
   answer = { ok: true, text: "Kurz.\n---\nLang.", truncated: false, usage: { in: 1, out: 1 }, durationMs: 1, errorClass: null, problems: [] };
   const row = await runOnce();
   assert.equal(row.state, "done");
+  assert.equal(dbm.scheduleLocalModel(row.session_id), "gemma4:12b");
   assert.equal(runs[0].model, "gemma4:12b");
   assert.ok(runs[0].input.includes("SECRET-MAIL"));
   assert.deepEqual(asked, [true]);
@@ -71,17 +72,33 @@ test("a failed local run fails; Claude does not step in", { skip: !POSIX }, asyn
   assert.equal(existsSync(marker), false, "Claude was not started");
 });
 
-test("a chat from before the switch stays local when the file breaks, loses the entry or is deleted", { skip: !POSIX }, () => {
+test("old chats without assistant messages stay local after config changes", { skip: !POSIX }, () => {
   const file = join(dir, "automations.json");
   const good = JSON.parse(readFileSync(file, "utf8"));
-  const set = (text) => { writeFileSync(file, text, { mode: 0o600 }); p4.reload(); return p4.followUp("chat-written-by-claude", "briefing"); };
+  const set = (text) => { writeFileSync(file, text, { mode: 0o600 }); p4.reload(); };
+  const id = "briefing";
+  const legacy = "legacy-local-chat";
+  const current = "new-local-chat";
   const local = { engine: "local", model: "gemma4:12b" };
-  assert.deepEqual(set(JSON.stringify(good)), local);
-  assert.deepEqual(set("{ broken"), local);
-  assert.deepEqual(p4.followUp("other-chat", "never-seen"), { engine: null, reason: "config" });
-  assert.deepEqual(set(JSON.stringify({ ...good, automations: [{ ...good.automations[0], id: "renamed" }] })), local);
-  rmSync(file); p4.reload();
-  assert.deepEqual(p4.followUp("chat-written-by-claude", "briefing"), local);
+
+  // Before the engine was stored on the chat, only its automation's setting
+  // identified the model if the run stopped before creating an assistant row.
+  dbm.createScheduleSession(legacy, ME, "Old briefing", id);
+  dbm.insertUserMessage(legacy, "legacy-user", "Invented private appointment");
+  dbm.createScheduleSession(current, ME, "New briefing", id, "local", "new-test:1b");
+
   const { engine: _e, localModel: _m, ...claude } = good.automations[0];
-  assert.deepEqual(set(JSON.stringify({ ...good, automations: [claude] })), { engine: "claude" }, "only the owner's file opens it again");
+  set(JSON.stringify({ ...good, automations: [claude] }));
+  assert.deepEqual(p4.followUp(legacy, id), local);
+  assert.deepEqual(p4.followUp(current, id), { engine: "local", model: "new-test:1b" });
+
+  set(JSON.stringify({ ...good, automations: [{ ...good.automations[0], localModel: "changed-test:2b" }] }));
+  set("{ broken");
+  assert.deepEqual(p4.followUp(legacy, id), local);
+  assert.deepEqual(p4.followUp("other-chat", "never-seen"), { engine: null, reason: "config" });
+  set(JSON.stringify({ ...good, automations: [{ ...good.automations[0], id: "renamed" }] }));
+  assert.deepEqual(p4.followUp(legacy, id), local);
+  rmSync(file); p4.reload();
+  assert.deepEqual(p4.followUp(legacy, id), local);
+  assert.deepEqual(p4.followUp(current, id), { engine: "local", model: "new-test:1b" });
 });

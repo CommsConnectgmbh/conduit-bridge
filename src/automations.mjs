@@ -43,13 +43,15 @@ export const LATE_AFTER_MS = 2 * 3600 * 1000;
 export const MANUAL_THROTTLE_MS = 2 * 60 * 1000;
 export const TICK_MS = 30 * 1000;
 const FINAL = new Set(["done", "failed", "skipped"]);
-const NON_RETRYABLE = new Set(["collect_invalid", "collect_too_large", "profile_mismatch"]);
+const NON_RETRYABLE = new Set(["collect_invalid", "collect_too_large", "profile_mismatch", "engine_unconfirmed"]);
 const CHANNEL_STATES = new Set(["sent", "failed", "unknown", "off", "pending", "held"]);
 
 export function ensureAutomationSchema(db) {
   for (const ddl of ["ALTER TABLE automation_runs ADD COLUMN notice_due INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE automation_runs ADD COLUMN delivery_started INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE automation_runs ADD COLUMN late_sent INTEGER NOT NULL DEFAULT 0"]) {
+    "ALTER TABLE automation_runs ADD COLUMN late_sent INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE automation_runs ADD COLUMN engine TEXT",
+    "ALTER TABLE automation_runs ADD COLUMN local_model TEXT"]) {
     try { db.exec(ddl); } catch { /* table new or column present */ }
   }
   db.exec(`
@@ -57,6 +59,8 @@ export function ensureAutomationSchema(db) {
       id TEXT PRIMARY KEY,
       automation_id TEXT NOT NULL,
       kind TEXT NOT NULL,
+      engine TEXT,
+      local_model TEXT,
       slot_date TEXT,
       slot_at INTEGER,
       tz TEXT NOT NULL,
@@ -109,6 +113,7 @@ function rowToRun(r) {
   try { delivery = r.delivery ? JSON.parse(r.delivery) : null; } catch { /* keep null */ }
   return {
     id: r.id, kind: r.kind, slotDate: r.slot_date, slotAt: r.slot_at, tz: r.tz, state: r.state, attempts: r.attempts,
+    engine: r.engine, localModel: r.local_model,
     nextAttemptAt: r.next_attempt_at, errorClass: r.error_class, sessionId: r.session_id, messageId: r.msg_id,
     header, summary: r.summary, delivery: delivery || { telegram: "off", push: "off" },
     durationMs: r.duration_ms, tokens: r.tokens_in === null || r.tokens_in === undefined ? null : { in: r.tokens_in, out: r.tokens_out },
@@ -157,8 +162,8 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
   const Q = {
     bySlot: db.prepare(`SELECT * FROM automation_runs WHERE automation_id = ? AND slot_date = ? AND kind = 'schedule'`),
     byId: db.prepare(`SELECT * FROM automation_runs WHERE id = ?`),
-    insert: db.prepare(`INSERT INTO automation_runs (id, automation_id, kind, slot_date, slot_at, tz, state, attempts, next_attempt_at, delivery, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?) ON CONFLICT DO NOTHING`),
+    insert: db.prepare(`INSERT INTO automation_runs (id, automation_id, kind, slot_date, slot_at, tz, state, attempts, next_attempt_at, delivery, created_at, engine, local_model)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`),
     update: db.prepare(`UPDATE automation_runs SET state = ?, attempts = ?, next_attempt_at = ?, error_class = ?, session_id = ?, msg_id = ?,
       header = ?, summary = ?, delivery = ?, duration_ms = ?, tokens_in = ?, tokens_out = ?, notice_sent = ?, notice_due = ?, delivery_started = ?, late_sent = ?, started_at = ?, ended_at = ? WHERE id = ?`),
     latest: db.prepare(`SELECT * FROM automation_runs WHERE automation_id = ? ORDER BY COALESCE(slot_at, created_at) DESC, rowid DESC LIMIT 1`),
@@ -410,6 +415,11 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
       if (pastWindow(a, r)) { await fail(a, r, "expired"); return "failed"; }
       if (r.attempts >= MAX_ATTEMPTS) { await fail(a, r, r.errorClass || "summarize_failed"); return "failed"; }
       if (!deps.capacity()) { defer(r, "capacity"); return "capacity"; }
+      // Rows from before engine selection was recorded cannot safely be retried.
+      if ((r.engine !== "local" && r.engine !== "claude") || (r.engine === "claude" && a.engine === "local")) {
+        await fail(a, r, "engine_unconfirmed"); return "failed";
+      }
+      a = { ...a, engine: r.engine, localModel: r.localModel };
       r.attempts += 1;
       r.state = "collecting";
       r.errorClass = null;
@@ -478,7 +488,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
   function newRun(a, kind, slot) {
     const id = `r_${randomUUID()}`;
     const ch = JSON.stringify({ telegram: a.deliver ? "pending" : "off", push: a.push ? "pending" : "off" });
-    const res = Q.insert.run(id, a.id, kind, slot?.slotDate ?? null, slot?.slotAt ?? null, loaded.config.tz, "claimed", now(), ch, now());
+    const res = Q.insert.run(id, a.id, kind, slot?.slotDate ?? null, slot?.slotAt ?? null, loaded.config.tz, "claimed", now(), ch, now(), a.engine ?? "claude", a.localModel ?? null);
     return res.changes === 1 ? get(id) : null;
   }
 
@@ -523,7 +533,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
         const since = Q.firstSeen.get(a.id)?.first_seen ?? t;
         if (s && s.slotAt >= since && t >= s.slotAt + a.windowMs && !Q.bySlot.get(a.id, date)) {
           const id = `r_${randomUUID()}`;
-          Q.insert.run(id, a.id, "schedule", date, s.slotAt, tz, "skipped", null, JSON.stringify({ telegram: "off", push: "off" }), t);
+          Q.insert.run(id, a.id, "schedule", date, s.slotAt, tz, "skipped", null, JSON.stringify({ telegram: "off", push: "off" }), t, a.engine ?? "claude", a.localModel ?? null);
         }
       }
       const due = dueSlot(a.schedule, tz, t, a.windowMs);

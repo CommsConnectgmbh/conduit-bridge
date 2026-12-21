@@ -3696,8 +3696,8 @@ function retryOutcome(rt, sid, userMessageId) {
  * A question in a chat that an automation created. Runs in the scheduled
  * profile (isolated-claude.mjs): no tools, no MCP, no settings, no hooks, a
  * fresh process with this chat's own history as data. No queue: one answer at
- * a time in such a chat. A chat the local model wrote in, or whose automation is
- * set to it, stays with the local model (schedule-engine.mjs).
+ * a time in such a chat. A chat assigned to a local model keeps that choice
+ * for follow-ups (schedule-engine.mjs).
  */
 const FOLLOW_UP_HISTORY_CHARS = 60_000;
 function handleScheduleFollowUp(rt, sid, email, msg, send) {
@@ -3762,7 +3762,8 @@ function handleScheduleFollowUp(rt, sid, email, msg, send) {
       const stopped = r.errorClass === "stopped" || inflight.abortedByStop;
       const message = stopped ? "Stopped." : r.errorClass === "summarize_timeout" ? "The answer took too long and was stopped."
         : r.errorClass === "local_unavailable" ? "The local AI model on this machine could not be used."
-        : r.problems?.includes("input_too_long") ? "This chat is too long for the local AI model." : "The answer could not be written.";
+        : r.problems?.includes("input_too_long") ? "This chat is too long for the local AI model."
+        : r.problems?.includes("answer_too_long") ? "The answer exceeded the local AI output limit." : "The answer could not be written.";
       const state = stopped ? "interrupted" : "error";
       // The attach replay reads errorMsg: without it a reconnecting app was
       // told "done" for an answer that failed.

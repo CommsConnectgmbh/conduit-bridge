@@ -160,10 +160,10 @@ Rules for the file:
 { "id": "briefing", "title": "Morning briefing", "engine": "local", "localModel": "gemma4:12b", "schedule": { "time": "07:00", "days": [1, 2, 3, 4, 5] }, "prompt": "…", "collect": ["/Users/me/.local/bin/briefing-collect"] }
 ```
 
-- The collected text goes only to `http://127.0.0.1:11434`. `OLLAMA_HOST` is ignored here, and before anything is sent the service must describe the model as one that is stored on this machine; Ollama's cloud models are refused.
-- Nothing falls back to Claude. If the service is down, the run is retried like any other failure and then reported as failed (`local_unavailable`). Input that does not fit into the model's context fails the run instead of being cut.
+- The bridge sends the collected text directly to `http://127.0.0.1:11434` and ignores `OLLAMA_HOST` and proxy settings. Redirects and responses with cloud model metadata are rejected. Before sending the text, the bridge checks that Ollama reports the model is stored on this machine.
+- Each run records its engine and local model. Retries of a local run keep that model even if the configuration changes. Pending runs from older versions with an unknown engine fail before collection. Input that exceeds the model’s context and answers that exceed the output limit both fail the run.
 - The claude.ai connectors (Gmail, Outlook mail, Outlook calendar under "Connections") are read by a Claude process. A local briefing does not read them and lists them as unavailable. Fetch such sources in your `collect` command, or switch the connection off. The "Check" button of such a connection still reads it through Claude.
-- Questions in a chat written by the local model are answered by the local model, also after the automation is set back to Claude. While an automation is set to `local`, this also holds for its older chats, and it stays so if the automation is removed from the file. If the file cannot be used, questions in other briefing chats are refused until it is fixed. A chat too long for the local model is refused, not shortened.
+- A chat created by a local run keeps its local model, even if the run never wrote an answer. Setting an automation to `local` also makes its existing chats local. These chats stay local after configuration changes or removal. If the configuration file is broken, other briefing chats refuse follow-ups. A legacy chat with neither a known local model nor a recorded Claude turn also refuses follow-ups. A chat that exceeds the local model’s context is refused.
 - A bridge that does not know these two fields refuses the whole file, so update the bridge first.
 
 Your `deliver` command must send plain text without link previews. The briefing contains other people's text, and a preview would fetch a link from it.

@@ -3,6 +3,9 @@
 // confirmed answer is kept.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createServer } from "node:http";
+import { promisify } from "node:util";
 import { contextFor, isLocalModelName, runIsolatedLocal } from "../src/isolated-local.mjs";
 import { followUpEngine } from "../src/schedule-engine.mjs";
 
@@ -12,7 +15,7 @@ const END = { message: { role: "assistant", content: "" }, done: true, done_reas
 const SECRET = "SECRET-MAIL-TEXT";
 
 /** lines: objects, raw strings or Uint8Arrays; hang: never ends by itself. */
-function service({ show = SHOW, showStatus = 200, lines = [say("Hallo"), END], hang = false, down = false } = {}) {
+function service({ show = SHOW, showStatus = 200, chatStatus = 200, lines = [say("Hallo"), END], hang = false, down = false } = {}) {
   const calls = [];
   const fetchFn = async (url, o) => {
     calls.push({ url, ...o, body: JSON.parse(o.body) });
@@ -25,7 +28,7 @@ function service({ show = SHOW, showStatus = 200, lines = [say("Hallo"), END], h
         if (!hang) return c.close();
         o.signal.addEventListener("abort", () => c.error(o.signal.reason));
       },
-    }));
+    }), { status: chatStatus });
   };
   return { calls, fetchFn };
 }
@@ -92,9 +95,9 @@ test("umlauts split across chunks survive; a last line without a newline counts;
   assert.equal(r.text, "Grüße");
 });
 
-test("an answer above the limit is cut and says so; too long an input is refused before sending", async () => {
+test("an answer above the limit fails; too long an input is refused before sending", async () => {
   const r = await run({ lines: [say("abc"), say("def"), END] }, { args: { maxChars: 4 } });
-  assert.deepEqual([r.ok, r.text, r.truncated], [true, "abcd", true]);
+  failed(r, "summarize_failed", "answer_too_long");
   const long = await run({}, { args: { input: "x".repeat(400_000) } });
   failed(long, "summarize_failed", "input_too_long"); assert.equal(long.calls.length, 0);
   assert.equal(contextFor(100), 16384);
@@ -119,4 +122,100 @@ test("follow-up questions: local once local was involved, Claude only when that 
     [{ remembered: "r:1b" }, L("r:1b")], [{ remembered: "r:1b", rejected: true }, L("r:1b")],
     [{ rejected: true }, { engine: null, reason: "config" }],
   ]) assert.deepEqual(followUpEngine(input), want, JSON.stringify(input));
+});
+
+test("a cloud-backed chat response keeps no text", async () => {
+  for (const field of ["remote_model", "remote_host"]) {
+    failed(await run({ lines: [say("partial"), { ...END, [field]: "remote.example.test" }] }),
+      "local_unavailable", "not_local");
+  }
+});
+
+test("oversized NDJSON lines fail even when the newline arrives in the same chunk", async () => {
+  const oversized = JSON.stringify({ ...say("answer"), padding: "x".repeat(4 * 1024 * 1024) });
+  failed(await run({ lines: [oversized + "\n", END] }), "summarize_failed", "unreadable_output");
+  failed(await run({ lines: [say("answer"), JSON.stringify({ ...END, padding: "x".repeat(4 * 1024 * 1024) })] }),
+    "summarize_failed", "unreadable_output");
+});
+
+test("only HTTP 200 is accepted; redirects are refused", async () => {
+  for (const status of [201, 302]) {
+    const show = await run({ showStatus: status });
+    failed(show, "local_unavailable", "unreachable");
+    assert.equal(sent(show), false);
+    failed(await run({ chatStatus: status }), "local_unavailable", "refused");
+  }
+});
+
+const localModule = new URL("../src/isolated-local.mjs", import.meta.url).href;
+async function proxyChild(proxy, script) {
+  return promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], {
+    timeout: 5000,
+    env: { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: proxy, HTTPS_PROXY: proxy },
+  });
+}
+
+test("Node's environment proxy sees no requests from the local engine", async (t) => {
+  if (!process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) return t.skip("Node lacks built-in environment proxy support");
+  const requests = [];
+  const proxy = createServer((req, res) => { requests.push(req.url); res.writeHead(502).end(); });
+  proxy.on("connect", (req, socket) => { requests.push(req.url); socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"); });
+  try {
+    await new Promise((resolve, reject) => {
+      proxy.once("error", reject);
+      proxy.listen(0, "127.0.0.1", resolve);
+    });
+  } catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES") return t.skip("loopback listen is denied");
+    throw error;
+  }
+  t.after(() => proxy.close());
+  const address = `http://127.0.0.1:${proxy.address().port}`;
+  await proxyChild(address, `await fetch("http://127.0.0.1:11434/api/show").catch(() => {});`);
+  assert.equal(requests.length, 1, "control request reached the proxy");
+  requests.length = 0;
+  const paths = [];
+  const ollama = createServer((req, res) => {
+    paths.push(req.url);
+    req.resume();
+    if (req.url === "/api/show") return res.end(JSON.stringify(SHOW));
+    res.writeHead(307, { location: address + "/redirect" }).end();
+  });
+  await new Promise((resolve, reject) => {
+    ollama.once("error", reject);
+    ollama.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(() => ollama.close());
+  const { stdout } = await proxyChild(address, `
+    import { Socket } from "node:net";
+    const connect = Socket.prototype.connect;
+    Socket.prototype.connect = function (args, ...rest) {
+      // Keep production's fixed port while giving this test its own socket.
+      if (Array.isArray(args) && Number(args[0].port) === 11434) args[0].port = ${ollama.address().port};
+      return connect.call(this, args, ...rest);
+    };
+    const { runIsolatedLocal } = await import(${JSON.stringify(localModule)});
+    const result = await runIsolatedLocal({ model: "invented:1b", input: "synthetic note", deadlineMs: 2000 });
+    console.log(JSON.stringify(result));
+  `);
+  assert.deepEqual(paths, ["/api/show", "/api/chat"]);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(JSON.parse(stdout).problems, ["refused"]);
+});
+
+test("the local engine dials loopback directly with the Node environment proxy enabled", async (t) => {
+  if (!process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) return t.skip("Node lacks built-in environment proxy support");
+  const { stdout } = await proxyChild("http://127.0.0.1:18088", `
+    import { Socket } from "node:net";
+    const ports = [];
+    Socket.prototype.connect = function ([options]) {
+      ports.push(Number(options.port));
+      queueMicrotask(() => this.destroy(new Error("synthetic connection failure")));
+      return this;
+    };
+    const { runIsolatedLocal } = await import(${JSON.stringify(localModule)});
+    await runIsolatedLocal({ model: "invented:1b", input: "synthetic note", deadlineMs: 200 });
+    console.log(JSON.stringify(ports));
+  `);
+  assert.deepEqual(JSON.parse(stdout), [11434]);
 });
