@@ -167,7 +167,7 @@ Rules for the file:
 - A chat created by a local run keeps its local model, even if the run never wrote an answer. Setting an automation to `local` also binds existing chats of that automation for the same owner. These chats stay local after configuration changes, removal or a change of account.
 - A bridge that does not know these two fields refuses the whole file, so update the bridge first.
 
-Your `deliver` command can send a completed briefing off this machine. To-dos and quotes from a local briefing can leave the device when you copy or share them. If Web Push is enabled, an encrypted notification leaves the device through the push service. Use plain text without link previews. The briefing contains other people's text, and a preview would fetch a link from it.
+Your `deliver` command can send a completed briefing off this machine. If a local run fails, the bridge does not call the external `deliver` command. To-dos and quotes from a local briefing can leave the device when you copy or share them. If Web Push is enabled, an encrypted notification leaves the device through the push service. Use plain text without link previews. The briefing contains other people's text, and a preview would fetch a link from it.
 
 To check a particular Ollama version and installed model with invented text, run `node scripts/check-local-limits.mjs MODEL` from the bridge source checkout. The command checks that an over-limit prompt is rejected and that the answer to a large prompt contains the marker from its first line.
 
@@ -227,7 +227,7 @@ On upgrade from 3.10.4, waiting or interrupted runs that need to collect again a
 
 Follow-ups require a briefing chat with a saved Claude answer and no local binding. If an existing `automations.json` cannot be validated, the bridge refuses follow-ups.
 
-To stop distribution, revert the release package and its signature together in the app repository. Installed bridges do not downgrade. Ship the correction as a signed higher version and keep the added database columns and local bindings. Set `CONDUIT_LOCAL_BRIEFING=0` in the bridge service configuration and restart to disable local briefing. Local and unconfirmed runs stay blocked while the setting is off. An explicit setting permanently blocks the built-in Claude briefing on this bridge. Keep the database and bindings in place.
+To stop distribution, revert the release package and its signature together in the app repository. Installed bridges do not downgrade. Ship the correction as a signed higher version and keep the added database columns and local bindings. Only the exact value `0` for `CONDUIT_LOCAL_BRIEFING` disables local briefing after restarting the bridge service. Local and unconfirmed runs stay blocked while the setting is off. An explicit setting permanently blocks the built-in Claude briefing on this bridge. Keep the database and bindings in place.
 
 ## Retention and logs
 

@@ -220,6 +220,8 @@ const Q = {
     VALUES (?, ?, ?, ?, ?, ?, 'schedule', ?, ?)
   `),
   scheduleLocalModel: db.prepare(`SELECT schedule_local_model FROM sessions WHERE id = ? AND origin = 'schedule'`),
+  unpinnedScheduleOwners: db.prepare(`SELECT DISTINCT user_email FROM sessions
+    WHERE origin = 'schedule' AND automation_id = ? AND schedule_local_model IS NULL`),
   pinScheduleChats: db.prepare(`
     UPDATE sessions SET schedule_local_model = COALESCE((
       SELECT NULLIF(model, '') FROM messages WHERE session_id = sessions.id AND role = 'assistant' AND engine = 'local'
@@ -230,10 +232,9 @@ const Q = {
   pinScheduleChat: db.prepare(`
     UPDATE sessions SET schedule_local_model = ? WHERE id = ? AND origin = 'schedule' AND schedule_local_model IS NULL
   `),
-  hasClaudeScheduleTurn: db.prepare(`
-    SELECT 1 FROM messages WHERE session_id = ? AND role = 'assistant'
-      AND engine = 'claude' AND origin = 'schedule' AND length(trim(content, char(32, 9, 10, 11, 12, 13, 160))) > 0
-    LIMIT 1
+  claudeScheduleAnswers: db.prepare(`
+    SELECT content FROM messages WHERE session_id = ? AND role = 'assistant'
+      AND engine = 'claude' AND origin = 'schedule'
   `),
   sessionOrigin: db.prepare(`SELECT origin, automation_id FROM sessions WHERE id = ?`),
   setTurnOrigin: db.prepare(`UPDATE messages SET origin = ?, profile = ? WHERE id = ? AND session_id = ?`),
@@ -517,7 +518,10 @@ export function scheduleLocalModel(sid) {
 }
 
 export function pinScheduleChats(owner, automationId, model) {
-  Q.pinScheduleChats.run(model, owner, automationId);
+  const normalized = owner.toLowerCase();
+  for (const { user_email: email } of Q.unpinnedScheduleOwners.all(automationId)) {
+    if (email.toLowerCase() === normalized) Q.pinScheduleChats.run(model, email, automationId);
+  }
 }
 
 export function pinScheduleChat(sid, model) {
@@ -525,7 +529,10 @@ export function pinScheduleChat(sid, model) {
 }
 
 export function hasClaudeScheduleTurn(sid) {
-  return !!Q.hasClaudeScheduleTurn.get(sid);
+  for (const { content } of Q.claudeScheduleAnswers.iterate(sid)) {
+    if (content.trim()) return true;
+  }
+  return false;
 }
 
 /** 'schedule' or 'live' for a session id (unknown ids: 'live'). */

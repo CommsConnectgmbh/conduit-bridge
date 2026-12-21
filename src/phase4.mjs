@@ -67,7 +67,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
 
   const localSetting = process.env.CONDUIT_LOCAL_BRIEFING !== undefined;
   const localHistoryKey = "automation.local.history";
-  const localKey = (owner, id) => "automation.local.owner:" + JSON.stringify([owner, id]);
+  const localKey = (owner, id) => "automation.local.owner:" + JSON.stringify([owner.toLowerCase(), id]);
 
   const automations = createAutomations({
     db, emergency, log, localEnabled,
@@ -84,9 +84,10 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
       push: pushToOwner,
       // The stored answer of a run, for a delivery resumed after a restart.
       fullText: async (run) => {
-        const cfg = config();
-        if (!cfg || !run.sessionId || !run.messageId) return null;
-        const m = (listMessages(run.sessionId, cfg.owner) || []).find((x) => x.id === run.messageId);
+        if (!run.owner || !run.sessionId || !run.messageId) return null;
+        const sidOwner = sessionOwner(run.sessionId);
+        if (sidOwner?.toLowerCase() !== run.owner) return null;
+        const m = (listMessages(run.sessionId, sidOwner) || []).find((x) => x.id === run.messageId);
         return m?.content || null;
       },
     },
@@ -136,7 +137,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     const choice = followUpEngine({
       pinned: scheduleLocalModel(sid),
       localUsed: lastLocalModel(sid),
-      automation: cfg?.owner === owner ? cfg.automations.find((a) => a.id === automationId) || null : null,
+      automation: cfg?.owner.toLowerCase() === owner.toLowerCase() ? cfg.automations.find((a) => a.id === automationId) || null : null,
       remembered: kvGet(localKey(owner, automationId)) || null,
       rejected: !st.enabled && st.reason !== "not_configured",
     });
@@ -151,8 +152,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
   }
 
   /** One scheduled run: its own chat (origin schedule), the model without tools. */
-  async function summarize({ run, automation, prompt, cwd, register, deadlineMs }) {
-    const cfg = config();
+  async function summarize({ run, automation, prompt, cwd, register, deadlineMs, canContinue }) {
     // Never a fallback from local to Claude: the owner chose "local" so that
     // this text stays on the machine.
     const local = automation.engine === "local";
@@ -161,8 +161,8 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     const sid = randomUUID();
     const userId = randomUUID();
     const assistantId = randomUUID();
-    const date = run.slotDate || localDate(Date.now(), cfg.tz);
-    createScheduleSession(sid, cfg.owner, `${automation.title} · ${date}`, automation.id, engine, model);
+    const date = run.slotDate || localDate(Date.now(), run.tz);
+    createScheduleSession(sid, run.owner, `${automation.title} · ${date}`, automation.id, engine, model);
     insertUserMessage(sid, userId, `${automation.title} (${run.kind === "manual" ? "started by hand" : "scheduled"}, ${date})`);
     insertAssistantPlaceholder(sid, assistantId, userId, model, "running", engine);
     setTurnOrigin(sid, assistantId, "schedule", "scheduled");
@@ -175,18 +175,19 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
       r = local ? await runLocal({ ...common, model }) : await runIsolatedClaude({ ...common, bin: claudeBin, cwd, model: claudeModel });
     } finally { summarizing--; }
     // The to-do block goes to the list, not into the chat (3.8.0).
-    const split = splitTodos(r.text || "");
+    const stillOwned = canContinue();
+    const split = splitTodos(stillOwned ? r.text || "" : "");
     const text = split.text;
     if (r.ok && text) appendAssistant(assistantId, text + (r.truncated ? "\n\n[answer cut at the length limit]" : ""), sid);
-    const ok = r.ok;
-    const errorClass = local && !ok && r.problems?.includes("answer_too_long") ? "answer_too_long" : r.errorClass;
+    const ok = stillOwned && r.ok;
+    const errorClass = !stillOwned ? "owner_changed" : local && !ok && r.problems?.includes("answer_too_long") ? "answer_too_long" : r.errorClass;
     setMessageStatus(sid, assistantId, ok ? "ok" : "error", ok ? null : (FAILURE_SUMMARY[errorClass] || FAILURE_SUMMARY.summarize_failed));
     setTurnEnd(sid, assistantId, ok ? null : "agent_error", 0);
     if (r.errorClass === "profile_mismatch") log("error", "scheduled_profile_mismatch", { automation: automation.id, problems: r.problems });
     if (local && !ok && r.errorClass !== "stopped") log("warn", "local_briefing_failed", { automation: automation.id, cls: r.errorClass, problems: r.problems });
     journal?.enabled && journal.turnFinished(sid, {
       state: ok ? "ok" : "error", kind: ok ? null : "agent_error", assistantId, userMessageId: userId, engine,
-      model, startedAt, chars: (r.text || "").length, steps: [], ts: Date.now(), origin: "schedule", profile: "scheduled",
+      model, startedAt, chars: text.length, steps: [], ts: Date.now(), origin: "schedule", profile: "scheduled",
     });
     // A cut answer may have lost part of the list: then keep the previous suggestions.
     return { ok, errorClass, sessionId: sid, messageId: assistantId, text, todos: ok && !r.truncated && split.found ? split.todos : null, usage: r.usage, durationMs: r.durationMs };
@@ -208,10 +209,11 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     }
   }
 
-  async function pushToOwner({ payload, signal }) {
+  async function pushToOwner({ run, payload, signal }) {
     const cfg = config();
     if (!cfg?.push || !vapid.keys) return "off";
-    const subs = pushSubscriptionsForOwner(cfg.owner);
+    if (run && run.owner !== cfg.owner.toLowerCase()) return "off";
+    const subs = pushSubscriptionsForOwner(run?.owner || cfg.owner);
     if (!subs.length) return "off";
     const results = await Promise.all(subs.map((s) => pushOne(s, payload, signal)));
     return results.includes("sent") ? "sent" : "failed";
@@ -275,7 +277,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
 
   function isOwner(auth) {
     const cfg = config();
-    return !!cfg && auth.email.toLowerCase() === cfg.owner;
+    return !!cfg && auth.email.toLowerCase() === cfg.owner.toLowerCase();
   }
 
   /** 7 local days, oldest first. Counted from stored facts only. */

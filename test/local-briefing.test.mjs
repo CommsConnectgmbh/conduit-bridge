@@ -225,14 +225,19 @@ test("switching local briefing off keeps the chat binding and refuses questions"
   assert.equal(existsSync(marker), false);
 });
 
-test("Claude provenance requires actual answer text", { skip: !POSIX }, () => {
-  for (const [i, content] of ["", " ", "\t", "\n", " \t\n\v\f\r\u00a0  ", "\u00a0 Antwort \n"].entries()) {
+test("Claude follow-ups require answer text after trimming ECMAScript whitespace", { skip: !POSIX }, () => {
+  const whitespace = " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+  const contents = ["", ...whitespace, whitespace, `${whitespace}Antwort${whitespace}`];
+  for (const [i, content] of contents.entries()) {
     const sid = `whitespace-${i}`;
     const aid = `whitespace-answer-${i}`;
     dbm.createScheduleSession(sid, ME, "Claude provenance", "provenance");
     dbm.insertAssistantPlaceholder(sid, aid, null, "test-claude", "ok", "claude");
     dbm.setTurnOrigin(sid, aid, "schedule", "scheduled");
     dbm.appendAssistant(aid, content, sid);
-    assert.equal(dbm.hasClaudeScheduleTurn(sid), !!content.trim(), JSON.stringify(content));
+    const hasAnswer = content.trim().length > 0;
+    assert.equal(dbm.hasClaudeScheduleTurn(sid), hasAnswer, JSON.stringify(content));
+    assert.deepEqual(p4.followUp(sid, "provenance"), hasAnswer ? { engine: "claude" } : unknownOrigin);
   }
+  assert.equal(existsSync(marker), false, "Claude was not started");
 });

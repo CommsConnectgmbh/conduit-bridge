@@ -13,8 +13,8 @@
 //   claimed → collecting → summarizing → delivering → done
 //                                    ↘ failed (final) / back to claimed (retry)
 //   skipped: the slot's window passed while the bridge was not running.
-// One scheduled run per automation and local date (partial unique index); a
-// per-automation lock row keeps scheduled runs, manual runs and resends from
+// One scheduled run per owner, automation and local date; a
+// lock row for the owner and automation keeps scheduled runs, manual runs and resends from
 // overlapping. At most MAX_ATTEMPTS attempts, RETRY_MS apart, inside the
 // window; an emergency stop or a full bridge does not use up an attempt.
 //
@@ -90,20 +90,85 @@ export function ensureAutomationSchema(db) {
       started_at INTEGER,
       ended_at INTEGER
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_automation_slot ON automation_runs(automation_id, slot_date) WHERE kind = 'schedule';
     CREATE INDEX IF NOT EXISTS idx_automation_runs_created ON automation_runs(automation_id, created_at DESC);
-    -- When an automation was first configured: a slot before that is not
-    -- "skipped", it simply did not exist yet.
-    CREATE TABLE IF NOT EXISTS automation_meta (
-      automation_id TEXT PRIMARY KEY,
-      first_seen INTEGER NOT NULL
+    CREATE TABLE IF NOT EXISTS automation_owner_meta (
+      owner TEXT NOT NULL,
+      automation_id TEXT NOT NULL,
+      first_seen INTEGER NOT NULL,
+      PRIMARY KEY (owner, automation_id)
     );
-    CREATE TABLE IF NOT EXISTS automation_locks (
-      automation_id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS automation_owner_locks (
+      owner TEXT NOT NULL,
+      automation_id TEXT NOT NULL,
       run_id TEXT NOT NULL,
-      locked_at INTEGER NOT NULL
+      locked_at INTEGER NOT NULL,
+      PRIMARY KEY (owner, automation_id)
     );
   `);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('automation_runs') WHERE name = 'owner'").get()) {
+      db.exec("ALTER TABLE automation_runs ADD COLUMN owner TEXT; DROP INDEX IF EXISTS idx_automation_slot");
+    }
+    // Keep the old index name so 3.10.4 can reopen this schema even after
+    // different owners have used the same slot. Its inserts omit owner.
+    db.exec(`
+      DROP TABLE IF EXISTS automation_owner_upgrade;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_automation_slot ON automation_runs(automation_id, slot_date)
+        WHERE kind = 'schedule' AND owner IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_automation_owner_slot ON automation_runs(owner, automation_id, slot_date)
+        WHERE kind = 'schedule' AND owner IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_automation_owner_created ON automation_runs(owner, automation_id, created_at DESC);
+      CREATE TABLE IF NOT EXISTS automation_meta (automation_id TEXT PRIMARY KEY, first_seen INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS automation_locks (automation_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, locked_at INTEGER NOT NULL);
+    `);
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+const normalizeOwner = (owner) => String(owner || "").toLowerCase();
+
+function adoptLegacyRuns(db, owner, knownOwners, recover) {
+  if (!db.prepare("SELECT 1 FROM automation_runs WHERE owner IS NULL LIMIT 1").get()) return;
+  const hasTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const hasSessions = !!hasTable.get("sessions");
+    if (hasSessions) {
+      // A linked chat proves the account even on a bridge used by multiple
+      // accounts. On a conflict keep the existing owned slot and the old row.
+      const linked = db.prepare(`SELECT r.id, s.user_email FROM automation_runs r
+        JOIN sessions s ON s.id = r.session_id AND s.origin = 'schedule' AND s.automation_id = r.automation_id
+        WHERE r.owner IS NULL AND s.user_email <> ''`);
+      const assign = db.prepare("UPDATE OR IGNORE automation_runs SET owner = ? WHERE id = ? RETURNING *");
+      for (const row of linked.all()) recover(assign.get(normalizeOwner(row.user_email), row.id));
+    }
+    // Older versions can write more unowned runs after a rollback. Adopt runs
+    // without a surviving chat when all retained account evidence agrees.
+    const retained = [];
+    for (const [table, column] of [["sessions", "user_email"], ["paired_devices", "email"],
+      ["e2e_devices", "email"], ["automation_runs", "owner"]]) {
+      if (hasTable.get(table)) retained.push(...db.prepare(
+        `SELECT DISTINCT ${column} AS owner FROM ${table} WHERE ${column} IS NOT NULL`
+      ).all().map((row) => normalizeOwner(row.owner)));
+    }
+    const accounts = new Set([...knownOwners.map(normalizeOwner), ...retained].filter(Boolean));
+    if (retained.includes(owner) && accounts.size === 1 && accounts.has(owner)) {
+      const noChat = hasSessions
+        ? "NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id = automation_runs.session_id)"
+        : "1";
+      const unlinked = db.prepare(`UPDATE OR IGNORE automation_runs SET owner = ? WHERE owner IS NULL AND ${noChat} RETURNING *`);
+      for (const row of unlinked.all(owner)) recover(row);
+      db.prepare("INSERT OR IGNORE INTO automation_owner_meta SELECT ?, automation_id, first_seen FROM automation_meta").run(owner);
+    }
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
 }
 
 function rowToRun(r) {
@@ -112,7 +177,7 @@ function rowToRun(r) {
   try { header = r.header ? JSON.parse(r.header) : null; } catch { /* keep null */ }
   try { delivery = r.delivery ? JSON.parse(r.delivery) : null; } catch { /* keep null */ }
   return {
-    id: r.id, kind: r.kind, slotDate: r.slot_date, slotAt: r.slot_at, tz: r.tz, state: r.state, attempts: r.attempts,
+    id: r.id, owner: r.owner, automationId: r.automation_id, kind: r.kind, slotDate: r.slot_date, slotAt: r.slot_at, tz: r.tz, state: r.state, attempts: r.attempts,
     engine: r.engine, localModel: r.local_model,
     nextAttemptAt: r.next_attempt_at, errorClass: r.error_class, sessionId: r.session_id, messageId: r.msg_id,
     header, summary: r.summary, delivery: delivery || { telegram: "off", push: "off" },
@@ -148,11 +213,15 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
   mkdirSync(workDir, { recursive: true, mode: 0o700 });
   let loaded = { enabled: false, reason: "not_configured", detail: null, config: null };
   // The config of the last enabled load. A run that is under way keeps it
-  // when the app switches the briefing off meanwhile (3.9.0): it ends with
-  // the settings it started with instead of failing half way.
+  // when the app switches the briefing off or a config edit is rejected.
   let lastConfig = null;
   let running = 0;
-  const cfgOf = () => loaded.config || lastConfig;
+  let ownerGeneration = 0;
+  const currentOwner = () => normalizeOwner(loaded.config?.owner);
+  const bindOwner = (owner, allowRejected = false) => {
+    const generation = ownerGeneration;
+    return () => generation === ownerGeneration && ownerMatches(owner, allowRejected);
+  };
   const active = new Set(); // process handles of running stages
   let timer = null;
   let lastTick = now();
@@ -160,32 +229,33 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
   const lastResend = new Map(); // runId -> ms
 
   const Q = {
-    bySlot: db.prepare(`SELECT * FROM automation_runs WHERE automation_id = ? AND slot_date = ? AND kind = 'schedule'`),
+    bySlot: db.prepare(`SELECT * FROM automation_runs WHERE owner = ? AND automation_id = ? AND slot_date = ? AND kind = 'schedule'`),
     byId: db.prepare(`SELECT * FROM automation_runs WHERE id = ?`),
-    insert: db.prepare(`INSERT INTO automation_runs (id, automation_id, kind, slot_date, slot_at, tz, state, attempts, next_attempt_at, delivery, created_at, engine, local_model)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`),
+    insert: db.prepare(`INSERT INTO automation_runs (id, automation_id, owner, kind, slot_date, slot_at, tz, state, attempts, next_attempt_at, delivery, created_at, engine, local_model)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`),
     update: db.prepare(`UPDATE automation_runs SET state = ?, attempts = ?, next_attempt_at = ?, error_class = ?, session_id = ?, msg_id = ?,
-      header = ?, summary = ?, delivery = ?, duration_ms = ?, tokens_in = ?, tokens_out = ?, notice_sent = ?, notice_due = ?, delivery_started = ?, late_sent = ?, started_at = ?, ended_at = ? WHERE id = ?`),
-    latest: db.prepare(`SELECT * FROM automation_runs WHERE automation_id = ? ORDER BY COALESCE(slot_at, created_at) DESC, rowid DESC LIMIT 1`),
-    latestOk: db.prepare(`SELECT * FROM automation_runs WHERE automation_id = ? AND state = 'done' AND error_class IS NULL ORDER BY COALESCE(slot_at, created_at) DESC, rowid DESC LIMIT 1`),
-    seen: db.prepare(`INSERT INTO automation_meta (automation_id, first_seen) VALUES (?, ?) ON CONFLICT DO NOTHING`),
-    firstSeen: db.prepare(`SELECT first_seen FROM automation_meta WHERE automation_id = ?`),
-    lastManual: db.prepare(`SELECT created_at FROM automation_runs WHERE automation_id = ? AND kind = 'manual' ORDER BY created_at DESC LIMIT 1`),
-    open: db.prepare(`SELECT * FROM automation_runs WHERE state NOT IN ('done', 'failed', 'skipped')`),
-    lock: db.prepare(`INSERT INTO automation_locks (automation_id, run_id, locked_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`),
-    unlock: db.prepare(`DELETE FROM automation_locks WHERE automation_id = ? AND run_id = ?`),
-    clearLocks: db.prepare(`DELETE FROM automation_locks`),
-    finalPending: db.prepare(`SELECT * FROM automation_runs WHERE state IN ('done', 'failed') AND delivery_started = 1 AND delivery LIKE '%"pending"%'`),
-    undelivered: db.prepare(`SELECT * FROM automation_runs WHERE state = 'delivering' AND delivery_started = 0`),
-    noticesDue: db.prepare(`SELECT * FROM automation_runs WHERE notice_due = 1 AND notice_sent = 0`),
-    resumeHeld: db.prepare(`UPDATE automation_runs SET next_attempt_at = ? WHERE state = 'claimed' AND error_class = 'emergency'`),
-    isLocked: db.prepare(`SELECT 1 FROM automation_locks WHERE automation_id = ?`),
-    runsBetween: db.prepare(`SELECT * FROM automation_runs WHERE kind = 'schedule' AND slot_date >= ? AND slot_date <= ? ORDER BY slot_date ASC`),
+      header = ?, summary = ?, delivery = ?, duration_ms = ?, tokens_in = ?, tokens_out = ?, notice_sent = ?, notice_due = ?, delivery_started = ?, late_sent = ?, started_at = ?, ended_at = ? WHERE id = ? AND owner = ?`),
+    latest: db.prepare(`SELECT * FROM automation_runs WHERE owner = ? AND automation_id = ? ORDER BY COALESCE(slot_at, created_at) DESC, rowid DESC LIMIT 1`),
+    latestOk: db.prepare(`SELECT * FROM automation_runs WHERE owner = ? AND automation_id = ? AND state = 'done' AND error_class IS NULL ORDER BY COALESCE(slot_at, created_at) DESC, rowid DESC LIMIT 1`),
+    seen: db.prepare(`INSERT INTO automation_owner_meta (owner, automation_id, first_seen) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`),
+    firstSeen: db.prepare(`SELECT first_seen FROM automation_owner_meta WHERE owner = ? AND automation_id = ?`),
+    lastManual: db.prepare(`SELECT created_at FROM automation_runs WHERE owner = ? AND automation_id = ? AND kind = 'manual' ORDER BY created_at DESC LIMIT 1`),
+    recoverable: db.prepare(`SELECT * FROM automation_runs WHERE owner IS NOT NULL AND state IN ('collecting', 'summarizing', 'delivering')`),
+    open: db.prepare(`SELECT * FROM automation_runs WHERE owner = ? AND automation_id = ? AND state NOT IN ('done', 'failed', 'skipped')`),
+    lock: db.prepare(`INSERT INTO automation_owner_locks (owner, automation_id, run_id, locked_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`),
+    unlock: db.prepare(`DELETE FROM automation_owner_locks WHERE owner = ? AND automation_id = ? AND run_id = ?`),
+    clearLocks: db.prepare(`DELETE FROM automation_owner_locks`),
+    finalPending: db.prepare(`SELECT * FROM automation_runs WHERE owner IS NOT NULL AND state IN ('done', 'failed') AND delivery_started = 1 AND delivery LIKE '%"pending"%'`),
+    undelivered: db.prepare(`SELECT * FROM automation_runs WHERE owner = ? AND state = 'delivering' AND delivery_started = 0`),
+    noticesDue: db.prepare(`SELECT * FROM automation_runs WHERE owner = ? AND notice_due = 1 AND notice_sent = 0`),
+    resumeHeld: db.prepare(`UPDATE automation_runs SET next_attempt_at = ? WHERE owner = ? AND state = 'claimed' AND error_class = 'emergency'`),
+    isLocked: db.prepare(`SELECT 1 FROM automation_owner_locks WHERE owner = ? AND automation_id = ?`),
+    runsBetween: db.prepare(`SELECT * FROM automation_runs WHERE owner = ? AND kind = 'schedule' AND slot_date >= ? AND slot_date <= ? ORDER BY slot_date ASC`),
   };
 
   const save = (r) => Q.update.run(r.state, r.attempts, r.nextAttemptAt ?? null, r.errorClass ?? null, r.sessionId ?? null, r.messageId ?? null,
     r.header ? JSON.stringify(r.header) : null, r.summary ?? null, JSON.stringify(r.delivery || { telegram: "off", push: "off" }),
-    r.durationMs ?? null, r.tokens ? r.tokens.in : null, r.tokens ? r.tokens.out : null, r.noticeSent ? 1 : 0, r.noticeDue ? 1 : 0, r.deliveryStarted ? 1 : 0, r.lateSent ? 1 : 0, r.startedAt ?? null, r.endedAt ?? null, r.id);
+    r.durationMs ?? null, r.tokens ? r.tokens.in : null, r.tokens ? r.tokens.out : null, r.noticeSent ? 1 : 0, r.noticeDue ? 1 : 0, r.deliveryStarted ? 1 : 0, r.lateSent ? 1 : 0, r.startedAt ?? null, r.endedAt ?? null, r.id, r.owner);
   const get = (id) => rowToRun(Q.byId.get(id));
 
   const register = (h, on) => { if (on) active.add(h); else active.delete(h); };
@@ -193,73 +263,104 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
   const disabledEngine = (r) => localEnabled || r.engine === "claude" ? null
     : r.engine === "local" ? "local_disabled" : "engine_unconfirmed";
 
-  function reload() {
-    loaded = loadAutomationsConfig(configPath, { knownOwners: deps.knownOwners() });
-    // No file: the briefing set up in the app (3.9.0), if there is one. A file
-    // that exists but is rejected stays rejected; the app never overrides it.
-    if (!loaded.enabled && loaded.reason === "not_configured" && deps.builtinConfig) {
+  function readConfig(knownOwners = deps.knownOwners()) {
+    let next = loadAutomationsConfig(configPath, { knownOwners });
+    // A rejected file takes precedence over the app briefing.
+    if (!next.enabled && next.reason === "not_configured" && deps.builtinConfig) {
       let b = null;
       try { b = deps.builtinConfig(); } catch (e) { log("error", "builtin_briefing_failed", { err: String(e?.message || e).slice(0, 120) }); }
-      if (b) loaded = { enabled: true, reason: null, detail: null, config: b, builtin: true };
+      if (b) next = { enabled: true, reason: null, detail: null, config: b, builtin: true };
     }
-    if (loaded.enabled) { lastConfig = loaded.config; for (const a of loaded.config.automations) Q.seen.run(a.id, now()); }
-    if (!loaded.enabled && loaded.reason !== "not_configured") log("warn", "automations_config_rejected", { reason: loaded.reason, detail: loaded.detail });
+    return next;
+  }
+
+  function ownerMatches(owner, allowRejected = false) {
+    if (!owner || normalizeOwner(lastConfig?.owner) !== owner) return false;
+    const knownOwners = deps.knownOwners();
+    if (!knownOwners.map(normalizeOwner).includes(owner)) return false;
+    const next = readConfig(knownOwners);
+    return next.enabled ? normalizeOwner(next.config.owner) === owner
+      : allowRejected || next.reason === "not_configured";
+  }
+
+  function reload() {
+    const knownOwners = deps.knownOwners();
+    loaded = readConfig(knownOwners);
+    const previousOwner = normalizeOwner(lastConfig?.owner);
+    if (previousOwner && (loaded.enabled
+      ? previousOwner !== currentOwner()
+      : !knownOwners.map(normalizeOwner).includes(previousOwner))) ownerGeneration++;
+    if (loaded.enabled) {
+      const owner = currentOwner();
+      lastConfig = loaded.config;
+      adoptLegacyRuns(db, owner, knownOwners, recoverRun);
+      for (const a of loaded.config.automations) Q.seen.run(owner, a.id, now());
+    } else if (loaded.reason !== "not_configured") {
+      log("warn", "automations_config_rejected", { reason: loaded.reason, detail: loaded.detail });
+    }
     return loaded;
   }
 
-  function automationById(id) {
-    return loaded.enabled ? loaded.config.automations.find((a) => a.id === id) || null : null;
+  function automationById(id, owner = currentOwner()) {
+    return owner && currentOwner() === owner ? loaded.config.automations.find((a) => a.id === id) || null : null;
   }
 
-  function tryLock(automationId, runId) {
-    return Q.lock.run(automationId, runId, now()).changes === 1;
+  function tryLock(r) {
+    return Q.lock.run(r.owner, r.automationId, r.id, now()).changes === 1;
+  }
+  const unlock = (r) => Q.unlock.run(r.owner, r.automationId, r.id);
+
+  /** Startup also recovers runs that could only be attributed after a reload. */
+  function recoverRun(row) {
+    if (!row) return;
+    const r = rowToRun(row);
+    if (r.state === "collecting" || r.state === "summarizing") {
+      // The interrupted attempt was counted when it started.
+      r.errorClass = "bridge_restart";
+      if (r.attempts >= MAX_ATTEMPTS) {
+        r.state = "failed";
+        r.endedAt = now();
+        r.noticeDue = true;
+      } else {
+        r.state = "claimed";
+        r.nextAttemptAt = now();
+      }
+      save(r);
+      log("warn", "automation_run_recovered", { id: r.id, automation: r.automationId, from: row.state });
+      return;
+    }
+    if (r.state === "delivering" && !r.deliveryStarted) {
+      // Written, but nothing was sent yet: the next tick delivers it.
+      log("warn", "automation_delivery_resumed", { id: r.id, automation: r.automationId });
+      return;
+    }
+    if (!r.deliveryStarted || (r.state !== "delivering" && r.state !== "done" && r.state !== "failed")) return;
+    const pending = ["telegram", "push"].filter((ch) => r.delivery[ch] === "pending");
+    if (r.state !== "delivering" && !pending.length) return;
+    for (const ch of pending) r.delivery[ch] = "unknown";
+    if (r.state === "delivering") {
+      r.state = "done";
+      r.endedAt ??= now();
+    }
+    save(r);
+    log("warn", "automation_delivery_unknown", { id: r.id, automation: r.automationId });
   }
 
-  /** Start-up recovery: see the header comment. */
   function sweep() {
     Q.clearLocks.run();
-    // A finished run whose delivery (briefing, failure or late notice, resend)
-    // was cut off: it may have gone out. Never sent again automatically.
-    for (const row of Q.finalPending.all()) {
-      const r = rowToRun(row);
-      for (const ch of ["telegram", "push"]) if (r.delivery[ch] === "pending") r.delivery[ch] = "unknown";
-      save(r);
-      log("warn", "automation_delivery_unknown", { id: r.id, automation: row.automation_id });
-    }
-    for (const row of Q.open.all()) {
-      const r = rowToRun(row);
-      if (r.state === "collecting" || r.state === "summarizing") {
-        // The interrupted attempt was counted when it started.
-        r.errorClass = "bridge_restart";
-        if (r.attempts >= MAX_ATTEMPTS) {
-          // Out of attempts: final, and the owner is told on the next tick
-          // through the normal notice path (once, never during a stop).
-          r.state = "failed"; r.endedAt = now();
-          r.noticeDue = true;
-        } else { r.state = "claimed"; r.nextAttemptAt = now(); }
-        save(r);
-        log("warn", "automation_run_recovered", { id: r.id, automation: row.automation_id, from: row.state });
-      } else if (r.state === "delivering" && !r.deliveryStarted) {
-        // Written, but nothing was sent yet: the next tick delivers it.
-        log("warn", "automation_delivery_resumed", { id: r.id, automation: row.automation_id });
-      } else if (r.state === "delivering") {
-        for (const ch of ["telegram", "push"]) if (r.delivery[ch] === "pending") r.delivery[ch] = "unknown";
-        r.state = "done";
-        r.endedAt = r.endedAt ?? now();
-        save(r);
-        log("warn", "automation_delivery_unknown", { id: r.id, automation: row.automation_id });
-      }
-    }
+    for (const row of Q.finalPending.all()) recoverRun(row);
+    for (const row of Q.recoverable.all()) recoverRun(row);
   }
 
   /** The automation's own sources, then the connections set up in the app. */
-  async function runCollect(a) {
-    const own = await runOwnCollect(a);
+  async function runCollect(a, r, canContinue) {
+    const own = await runOwnCollect(a, r.tz);
+    if (!canContinue()) return own;
     if (!own.ok || !deps.extraSources) return own;
     // The connections are the bridge owner's: they go only into briefings of
     // that same account, never into one an automations.json gives to another.
     const connOwner = String(deps.connectionsOwner?.() || "").toLowerCase();
-    if (!connOwner || String(cfgOf()?.owner || "").toLowerCase() !== connOwner) return own;
+    if (!connOwner || r.owner !== connOwner) return own;
     if (stopped()) return { ok: false, errorClass: "emergency" };
     let extra = [];
     try { extra = await deps.extraSources({ register, localOnly: a.engine === "local" }); } catch (e) { log("error", "connections_collect_failed", { err: String(e?.message || e).slice(0, 120) }); }
@@ -269,12 +370,12 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
     return { ...own, sources };
   }
 
-  async function runOwnCollect(a) {
+  async function runOwnCollect(a, tz) {
     if (!a.collect) return { ok: true, sources: [] };
     try { checkExecutable(a.collect[0]); } catch { return { ok: false, errorClass: "collect_failed" }; }
     const out = await runCommand({
       argv: a.collect, timeoutMs: COLLECT_TIMEOUT_MS, maxBytes: MAX_COLLECT_BYTES,
-      env: commandEnv(process.env, cfgOf().tz), cwd: workDir, register,
+      env: commandEnv(process.env, tz), cwd: workDir, register,
     });
     if (out.stopped) return { ok: false, errorClass: "emergency" };
     if (out.tooLarge) return { ok: false, errorClass: "collect_too_large" };
@@ -295,18 +396,19 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
       // is added or closed. An empty list does close (everything was settled).
       if (!Array.isArray(src.tasks)) continue;
       try {
-        deps.todos.syncSource(cfgOf().owner, { automationId: a.id, sourceId: src.id, sourceTitle: src.title, status: src.status, tasks: src.tasks, cut: !!src.tasksCut, runId: r.id });
+        deps.todos.syncSource(r.owner, { automationId: a.id, sourceId: src.id, sourceTitle: src.title, status: src.status, tasks: src.tasks, cut: !!src.tasksCut, runId: r.id });
       } catch (e) { log("error", "todos_sync_failed", { automation: a.id, source: src.id, err: String(e?.message || e).slice(0, 120) }); }
     }
   }
 
-  function todoCounts() {
-    if (!deps.todos || !cfgOf()) return null;
-    try { return { open: deps.todos.openCount(cfgOf().owner) }; } catch { return null; }
+  function todoCounts(owner) {
+    if (!deps.todos) return null;
+    try { return { open: deps.todos.openCount(owner) }; } catch { return null; }
   }
 
-  async function deliver(a, r, { header, summary, fullText }) {
-    const payload = deliveryPayload({ automation: a, run: r, header, summary, fullText, appHint: "Details in Conduit", todos: todoCounts() });
+  async function deliver(a, r, { header, summary, fullText }, canContinue) {
+    if (!canContinue()) return;
+    const payload = deliveryPayload({ automation: a, run: r, header, summary, fullText, appHint: "Details in Conduit", todos: todoCounts(r.owner) });
     if (stopped()) {
       r.delivery = { telegram: a.deliver ? "held" : "off", push: a.push ? "held" : "off" };
       save(r);
@@ -321,7 +423,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
       try {
         checkExecutable(a.deliver[0]);
         const out = await runCommand({ argv: a.deliver, stdin: JSON.stringify(payload), timeoutMs: DELIVER_TIMEOUT_MS,
-          env: commandEnv(process.env, cfgOf().tz), cwd: workDir, register });
+          env: commandEnv(process.env, r.tz), cwd: workDir, register });
         // Killed while sending: it may have gone out.
         res = out.stopped || out.timedOut ? "unknown" : out.code === 0 ? "sent" : "failed";
         if (out.stopped) haltedByStop = true;
@@ -332,7 +434,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
     if (a.push) {
       // A stop during the Telegram step ends the whole delivery, even if the
       // stop was released again before that process ended.
-      if (stopped() || haltedByStop) r.delivery.push = "held";
+      if (stopped() || haltedByStop || !canContinue()) r.delivery.push = "held";
       else {
         let res = "failed";
         const ac = new AbortController();
@@ -349,7 +451,8 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
     }
   }
 
-  async function notifyFailure(a, r, cls) {
+  async function notifyFailure(a, r, cls, canContinue = bindOwner(r.owner)) {
+    if (!canContinue()) return;
     // Nothing can be told for a run whose engine is switched off; drop the debt,
     // or the sweep picks the row up again on every tick.
     if (disabledEngine(r)) {
@@ -376,7 +479,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
     r.deliveryStarted = true;
     save(r);
     const summary = FAILURE_SUMMARY[cls] || FAILURE_SUMMARY.summarize_failed;
-    await deliver(a, r, { header: r.header ? renderHeader(r.header.sources) : "", summary, fullText: null });
+    await deliver(a, r, { header: r.header ? renderHeader(r.header.sources) : "", summary, fullText: null }, canContinue);
   }
 
   /** Not counted as an attempt; try again shortly. */
@@ -387,7 +490,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
     save(r);
   }
 
-  async function fail(a, r, cls) {
+  async function fail(a, r, cls, canContinue) {
     const retry = !NON_RETRYABLE.has(cls) && cls !== "expired" && r.attempts < MAX_ATTEMPTS && now() + RETRY_MS < windowEnd(a, r);
     r.errorClass = cls;
     if (retry) {
@@ -404,7 +507,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
     if (!r.noticeSent) r.noticeDue = true;
     save(r);
     log("warn", "automation_run_failed", { id: r.id, automation: a.id, cls, attempts: r.attempts });
-    await notifyFailure(a, r, cls);
+    await notifyFailure(a, r, cls, canContinue);
   }
 
   /** End of the time a run may still deliver in: slot (or creation) + window. */
@@ -419,7 +522,9 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
   }
 
   async function executeRun(a, r) {
-    if (!tryLock(a.id, r.id)) return "busy";
+    if (!ownerMatches(r.owner)) return "owner_changed";
+    const canContinue = bindOwner(r.owner, true);
+    if (!tryLock(r)) return "busy";
     let tmp = null;
     try {
       if (stopped()) { defer(r, "emergency"); return "emergency"; }
@@ -438,35 +543,37 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
       r.errorClass = null;
       r.startedAt = now();
       save(r);
-      const c = await runCollect(a);
+      const c = await runCollect(a, r, canContinue);
+      if (!canContinue()) return endOwnerChanged(r);
       if (c.errorClass === "emergency" || stopped()) { r.attempts -= 1; defer(r, "emergency"); return "emergency"; }
-      if (!c.ok) { await fail(a, r, c.errorClass); return "failed"; }
+      if (!c.ok) { await fail(a, r, c.errorClass, canContinue); return "failed"; }
       const sources = c.sources;
       r.header = headerFacts(sources);
       save(r);
       syncSourceTodos(a, r, sources);
-      if (sources.length && sources.every((s) => s.status === "error")) { await fail(a, r, "all_sources_failed"); return "failed"; }
+      if (sources.length && sources.every((s) => s.status === "error")) { await fail(a, r, "all_sources_failed", canContinue); return "failed"; }
 
-      if (pastWindow(a, r)) { await fail(a, r, "expired"); return "failed"; }
+      if (pastWindow(a, r)) { await fail(a, r, "expired", canContinue); return "failed"; }
       // Collecting took time; live chats may have filled every slot since.
       if (!deps.capacity()) { r.attempts -= 1; defer(r, "capacity"); return "capacity"; }
       r.state = "summarizing";
       save(r);
       tmp = mkdtempSync(join(workDir, "run-"));
-      const date = r.slotDate || localDate(now(), cfgOf().tz);
-      const prompt = scheduledPrompt({ title: a.title, date, tz: cfgOf().tz, ownerPrompt: a.prompt, sources });
-      const s = await deps.summarize({ run: r, automation: a, prompt, header: renderHeader(sources), cwd: tmp, register,
+      const date = r.slotDate || localDate(now(), r.tz);
+      const prompt = scheduledPrompt({ title: a.title, date, tz: r.tz, ownerPrompt: a.prompt, sources });
+      const s = await deps.summarize({ run: r, automation: a, prompt, header: renderHeader(sources), cwd: tmp, register, canContinue,
         deadlineMs: Math.max(1000, Math.min(SUMMARIZE_DEADLINE_MS, windowEnd(a, r) - now())) });
+      if (!canContinue()) return endOwnerChanged(r);
       r.sessionId = s.sessionId ?? r.sessionId;
       r.messageId = s.messageId ?? r.messageId;
       r.durationMs = s.durationMs ?? null;
       r.tokens = s.usage || null;
       save(r);
       if (s.errorClass === "stopped" || stopped()) { r.attempts -= 1; defer(r, "emergency"); return "emergency"; }
-      if (!s.ok) { await fail(a, r, s.errorClass || "summarize_failed"); return "failed"; }
+      if (!s.ok) { await fail(a, r, s.errorClass || "summarize_failed", canContinue); return "failed"; }
       r.summary = summaryOf(s.text);
       if (Array.isArray(s.todos) && deps.todos) {
-        try { deps.todos.replaceBriefing(cfgOf().owner, { automationId: a.id, runId: r.id, todos: s.todos }); }
+        try { deps.todos.replaceBriefing(r.owner, { automationId: a.id, runId: r.id, todos: s.todos }); }
         catch (e) { log("error", "todos_briefing_failed", { automation: a.id, err: String(e?.message || e).slice(0, 120) }); }
       }
       // Written, but the window is over (e.g. the Mac slept meanwhile): keep
@@ -482,7 +589,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
       // earlier); same write as the state, so a crash here resumes it.
       r.deliveryStarted = false;
       save(r);
-      await deliver(a, r, { header: renderHeader(sources), summary: r.summary, fullText: s.text });
+      await deliver(a, r, { header: renderHeader(sources), summary: r.summary, fullText: s.text }, canContinue);
       r.state = "done";
       r.endedAt = now();
       save(r);
@@ -490,30 +597,47 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
       return "done";
     } catch (e) {
       log("error", "automation_run_crashed", { id: r.id, automation: a.id, err: String(e?.message || e).slice(0, 200) });
-      try { await fail(a, r, "summarize_failed"); } catch { /* logged above */ }
+      if (!canContinue()) return endOwnerChanged(r);
+      try { await fail(a, r, "summarize_failed", canContinue); } catch { /* logged above */ }
       return "failed";
     } finally {
       if (tmp) { try { rmSync(tmp, { recursive: true, force: true }); } catch { /* best effort */ } }
-      Q.unlock.run(a.id, r.id);
+      unlock(r);
     }
+  }
+
+  function endOwnerChanged(r) {
+    r.state = "failed";
+    r.errorClass = "owner_changed";
+    r.nextAttemptAt = null;
+    r.endedAt = now();
+    r.noticeDue = false;
+    r.delivery = { telegram: "off", push: "off" };
+    save(r);
+    return "owner_changed";
   }
 
   function newRun(a, kind, slot) {
     const id = `r_${randomUUID()}`;
     const ch = JSON.stringify({ telegram: a.deliver ? "pending" : "off", push: a.push ? "pending" : "off" });
-    const res = Q.insert.run(id, a.id, kind, slot?.slotDate ?? null, slot?.slotAt ?? null, loaded.config.tz, "claimed", now(), ch, now(), a.engine ?? "claude", a.localModel ?? null);
+    const res = Q.insert.run(id, a.id, currentOwner(), kind, slot?.slotDate ?? null, slot?.slotAt ?? null, loaded.config.tz, "claimed", now(), ch, now(), a.engine ?? "claude", a.localModel ?? null);
     return res.changes === 1 ? get(id) : null;
   }
 
   async function tickOnce() {
     if (!loaded.enabled) return;
+    const config = loaded.config;
+    const owner = currentOwner();
+    const canContinue = bindOwner(owner);
+    if (!canContinue()) return;
     // Deliveries a crash interrupted before anything was sent.
     if (!stopped()) {
-      for (const row of Q.undelivered.all()) {
-        const a = automationById(row.automation_id);
-        if (!a || !tryLock(a.id, row.id)) continue;
+      for (const row of Q.undelivered.all(owner)) {
+        if (!canContinue() || loaded.config !== config) return;
+        const r = rowToRun(row);
+        const a = automationById(r.automationId, owner);
+        if (!a || !tryLock(r)) continue;
         try {
-          const r = rowToRun(row);
           const disabled = disabledEngine(r);
           if (disabled) {
             r.delivery = { telegram: "off", push: "off" };
@@ -525,41 +649,46 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
             save(r);
           } else {
             const fullText = a.deliverFull && deps.fullText ? await deps.fullText(r) : null;
-            await deliver(a, r, { header: r.header ? renderHeader(r.header.sources) : "", summary: r.summary || "", fullText });
+            if (!canContinue()) return;
+            await deliver(a, r, { header: r.header ? renderHeader(r.header.sources) : "", summary: r.summary || "", fullText }, canContinue);
             r.state = "done"; r.endedAt = r.endedAt ?? now(); save(r);
           }
-        } finally { Q.unlock.run(a.id, row.id); }
+        } finally { unlock(r); }
       }
     }
     // Owed failure notices (stored): sent when nothing stops them; a busy
     // lock or an active stop leaves them for a later tick.
     if (!stopped()) {
-      for (const row of Q.noticesDue.all()) {
-        const a = automationById(row.automation_id);
-        if (!a || !tryLock(a.id, row.id)) continue;
-        try { const r = rowToRun(row); await notifyFailure(a, r, r.errorClass || "summarize_failed"); } finally { Q.unlock.run(a.id, row.id); }
+      for (const row of Q.noticesDue.all(owner)) {
+        if (!canContinue() || loaded.config !== config) return;
+        const r = rowToRun(row);
+        const a = automationById(r.automationId, owner);
+        if (!a || !tryLock(r)) continue;
+        try { await notifyFailure(a, r, r.errorClass || "summarize_failed", canContinue); } finally { unlock(r); }
       }
     }
     const t = now();
-    const tz = loaded.config.tz;
-    for (const a of loaded.config.automations) {
+    const tz = config.tz;
+    for (const a of config.automations) {
+      if (!canContinue() || loaded.config !== config) return;
       // Windows that ended without any run: the bridge was off (skipped).
       for (let back = 7; back >= 0; back--) {
         const date = addDays(localDate(t, tz), -back);
         const s = slotOn(a.schedule, date, tz);
-        const since = Q.firstSeen.get(a.id)?.first_seen ?? t;
-        if (s && s.slotAt >= since && t >= s.slotAt + a.windowMs && !Q.bySlot.get(a.id, date)) {
+        const since = Q.firstSeen.get(owner, a.id)?.first_seen ?? t;
+        if (s && s.slotAt >= since && t >= s.slotAt + a.windowMs && !Q.bySlot.get(owner, a.id, date)) {
           const id = `r_${randomUUID()}`;
-          Q.insert.run(id, a.id, "schedule", date, s.slotAt, tz, "skipped", null, JSON.stringify({ telegram: "off", push: "off" }), t, a.engine ?? "claude", a.localModel ?? null);
+          Q.insert.run(id, a.id, owner, "schedule", date, s.slotAt, tz, "skipped", null, JSON.stringify({ telegram: "off", push: "off" }), t, a.engine ?? "claude", a.localModel ?? null);
         }
       }
       const due = dueSlot(a.schedule, tz, t, a.windowMs);
-      let r = due ? rowToRun(Q.bySlot.get(a.id, due.slotDate)) || newRun(a, "schedule", due) : null;
+      let r = due ? rowToRun(Q.bySlot.get(owner, a.id, due.slotDate)) || newRun(a, "schedule", due) : null;
       // Open runs whose window is over: expired.
-      for (const row of Q.open.all()) {
+      for (const row of Q.open.all(owner, a.id)) {
         const o = rowToRun(row);
-        if (row.automation_id !== a.id || t < windowEnd(a, o)) continue;
-        if (!tryLock(a.id, o.id)) continue;
+        if (!canContinue() || loaded.config !== config) return;
+        if (t < windowEnd(a, o)) continue;
+        if (!tryLock(o)) continue;
         try {
           if (o.state === "delivering" && !o.deliveryStarted) {
             // The briefing was written; only its delivery is too late. It is a
@@ -573,20 +702,22 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
           if (!o.noticeSent) o.noticeDue = true;
           save(o);
           log("warn", "automation_run_expired", { id: o.id, automation: a.id });
-          await notifyFailure(a, o, "expired");
-        } finally { Q.unlock.run(a.id, o.id); }
+          await notifyFailure(a, o, "expired", canContinue);
+        } finally { unlock(o); }
       }
       // Manual runs that were deferred (emergency stop, no free slot, restart).
-      for (const row of Q.open.all()) {
-        if (row.automation_id !== a.id || row.kind !== "manual" || row.state !== "claimed") continue;
-        if ((row.next_attempt_at ?? 0) <= now() && !Q.isLocked.get(a.id)) await execute(a, rowToRun(row));
+      for (const row of Q.open.all(owner, a.id)) {
+        if (!canContinue() || loaded.config !== config) return;
+        if (row.kind !== "manual" || row.state !== "claimed") continue;
+        if ((row.next_attempt_at ?? 0) <= now() && !Q.isLocked.get(owner, a.id)) await execute(a, rowToRun(row));
       }
+      if (!canContinue() || loaded.config !== config) return;
       if (!r) continue;
       r = get(r.id);
       if (FINAL.has(r.state)) continue;
       // Late notice once, never during an emergency stop.
-      if (t - r.slotAt > LATE_AFTER_MS && !r.lateSent && !r.noticeSent && !stopped() && tryLock(a.id, r.id)) {
-        try { await notifyFailure(a, r, "late"); } finally { Q.unlock.run(a.id, r.id); }
+      if (t - r.slotAt > LATE_AFTER_MS && !r.lateSent && !r.noticeSent && !stopped() && tryLock(r)) {
+        try { await notifyFailure(a, r, "late", canContinue); } finally { unlock(r); }
         r = get(r.id);
       }
       if (r.state === "claimed" && (r.nextAttemptAt ?? 0) <= now()) await execute(a, r);
@@ -629,7 +760,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
     activeCount() { return active.size; },
     /** After the emergency stop is released: held runs go on right away. */
     resumeAfterEmergency() {
-      Q.resumeHeld.run(now());
+      Q.resumeHeld.run(now(), currentOwner());
       setImmediate(() => tick());
     },
     /** Bridge shutdown: the groups are detached and would outlive us. */
@@ -650,19 +781,20 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
           id: a.id, title: a.title, schedule: a.schedule,
           nextAt: nextSlot(a.schedule, loaded.config.tz, t)?.slotAt ?? null,
           channels: { telegram: !!a.deliver, push: a.push },
-          lastRun: publicRun(rowToRun(Q.latest.get(a.id)), t),
-          latestOk: publicRun(rowToRun(Q.latestOk.get(a.id)), t),
+          lastRun: publicRun(rowToRun(Q.latest.get(currentOwner(), a.id)), t),
+          latestOk: publicRun(rowToRun(Q.latestOk.get(currentOwner(), a.id)), t),
         })),
       };
     },
 
     /** Manual run ("Create now"). Never counts as the day's scheduled run. */
     runNow(id) {
+      const owner = currentOwner();
       const a = automationById(id);
-      if (!a) return { ok: false, error: "disabled" };
+      if (!a || !ownerMatches(owner)) return { ok: false, error: "disabled" };
       if (stopped()) return { ok: false, error: "emergency" };
-      if (Q.isLocked.get(a.id)) return { ok: false, error: "busy" };
-      const last = Q.lastManual.get(a.id);
+      if (Q.isLocked.get(owner, a.id)) return { ok: false, error: "busy" };
+      const last = Q.lastManual.get(owner, a.id);
       if (last && now() - last.created_at < MANUAL_THROTTLE_MS) return { ok: false, error: "throttled" };
       const r = newRun(a, "manual", null);
       execute(a, r).catch(() => {});
@@ -672,13 +804,14 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
     /** Resend the stored header and summary of a finished run. */
     redeliver(runId) {
       const r = get(runId);
-      const a = r ? automationById(Q.byId.get(runId).automation_id) : null;
-      if (!r || !a) return { ok: false, error: "not_deliverable" };
+      const a = r ? automationById(r.automationId, r.owner) : null;
+      if (!r || !a || !ownerMatches(r.owner)) return { ok: false, error: "not_deliverable" };
       if (r.state !== "done" || !r.summary) return { ok: false, error: "not_deliverable" };
       if (disabledEngine(r)) return { ok: false, error: "not_deliverable" };
       if (stopped()) return { ok: false, error: "emergency" };
       if (now() - (lastResend.get(r.id) || -Infinity) < MANUAL_THROTTLE_MS) return { ok: false, error: "throttled" };
-      if (!tryLock(a.id, r.id)) return { ok: false, error: "busy" };
+      if (!tryLock(r)) return { ok: false, error: "busy" };
+      const canContinue = bindOwner(r.owner);
       lastResend.set(r.id, now());
       (async () => {
         try {
@@ -686,9 +819,9 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
           // stores the pending channels and the delivery start in one write,
           // so a crash leaves them to the sweep ("unknown"); the owner can
           // simply resend again.
-          await deliver(a, r, { header: r.header ? renderHeader(r.header.sources) : "", summary: r.summary, fullText: a.deliverFull && deps.fullText ? await deps.fullText(r) : null });
+          await deliver(a, r, { header: r.header ? renderHeader(r.header.sources) : "", summary: r.summary, fullText: a.deliverFull && deps.fullText ? await deps.fullText(r) : null }, canContinue);
         } finally {
-          Q.unlock.run(a.id, r.id);
+          unlock(r);
         }
       })().catch(() => {});
       return { ok: true };
@@ -696,7 +829,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
 
     /** Scheduled runs per local date, for the week view. */
     runsBetween(fromDate, toDate) {
-      return Q.runsBetween.all(fromDate, toDate).map((row) => ({ ...publicRun(rowToRun(row), now()), automationId: row.automation_id }));
+      return Q.runsBetween.all(currentOwner(), fromDate, toDate).map((row) => ({ ...publicRun(rowToRun(row), now()), automationId: row.automation_id }));
     },
 
     _get: get,
