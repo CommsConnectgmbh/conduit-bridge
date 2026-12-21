@@ -11,6 +11,7 @@ commit=$(git -C "$repo" rev-parse HEAD)
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 # A fresh clone holds exactly the committed files: nothing ignored, modified or added meanwhile.
+# createObject=rename: for file systems that refuse the hard links git uses by default.
 git -c core.createObject=rename clone -q --no-hardlinks --no-checkout "$repo" "$stage/src"
 git -C "$stage/src" checkout -q --detach "$commit"
 mkdir "$stage/archive"

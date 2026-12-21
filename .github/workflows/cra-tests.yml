@@ -12,7 +12,7 @@ jobs:
   release-archive:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -50,8 +50,10 @@ jobs:
           echo "second run refused, archive unchanged"
           # a failing step leaves no output folder
           mkdir "$RUNNER_TEMP/bin"
-          printf '#!/bin/sh\n[ "$1" = --version ] && echo 11.20.0 && exit 0\nexit 7\n' > "$RUNNER_TEMP/bin/npm"
+          printf '#!/bin/sh\n[ "$1" = --version ] && echo 11.20.0 && exit 0\necho "injected sbom failure" >&2\nexit 7\n' > "$RUNNER_TEMP/bin/npm"
           chmod +x "$RUNNER_TEMP/bin/npm"
-          if PATH="$RUNNER_TEMP/bin:$PATH" scripts/cra/archive-release.sh "$RUNNER_TEMP/broken"; then exit 1; fi
+          if msg=$(PATH="$RUNNER_TEMP/bin:$PATH" scripts/cra/archive-release.sh "$RUNNER_TEMP/broken" 2>&1); then exit 1; fi
+          echo "$msg"
+          grep -q "injected sbom failure" <<< "$msg"
           [ ! -e "$RUNNER_TEMP/broken" ]
           echo "failed run left no folder"
