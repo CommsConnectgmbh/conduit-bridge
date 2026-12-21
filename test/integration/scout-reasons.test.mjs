@@ -42,7 +42,7 @@ createInterface({input:process.stdin}).on("line",line=>{
   const reply=result=>out({id:m.id,result});
   if(state==="crash")process.exit(0);
   if(state==="silent")return;
-  if(m.method==="initialize")reply({userAgent:state==="cli"?"conduit_scout/0.177.40":"conduit_scout/0.177.4"});
+  if(m.method==="initialize")reply({userAgent:{cli:"conduit_scout/0.177.40",v178:"conduit_scout/0.178.0",v179:"conduit_scout/0.179.0",v1790:"conduit_scout/0.179.00"}[state]||"conduit_scout/0.177.4"});
   if(m.method==="config/read")reply({config:state==="setup"?{...config,openai_base_url:"https://wrong.invalid"}:config});
   if(m.method==="mcpServerStatus/list")reply({data:[]});
   if(m.method==="skills/list")reply({data:[{skills:[],errors:[]}]});
@@ -174,6 +174,15 @@ test("access refusal carries exactly one coarse reason, never with scoutLocks of
       setPlan("business");
       assert.equal((await reasonOf(c,uuid())).business,true,"recovered after " + state);
     }
+    // Admitted builds: 0.177.4 and 0.179.0, checked against each other on the
+    // app-server protocol. Anything between or beside them is refused.
+    setPlan("v179");
+    assert.deepEqual(await reasonOf(c,uuid()),{ ok:true, business:true },"0.179.0");
+    for (const state of ["v178","v1790"]) {
+      setPlan(state);
+      assert.deepEqual(await reasonOf(c,uuid()),{ ok:true, business:false, reason:"cli" },state);
+    }
+    setPlan("business");
     // Chat not eligible: not a UUID, missing id, discarded draft, bound elsewhere.
     assert.deepEqual(await reasonOf(c,"not-a-uuid"),{ ok:true, business:false, reason:"chat" });
     assert.deepEqual(await reasonOf(c,""),{ ok:true, business:false, reason:"chat" });

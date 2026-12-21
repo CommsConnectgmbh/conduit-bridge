@@ -39,6 +39,13 @@ function trusted(config) {
     Object.entries(telemetry).every(([k,v]) => config.otel?.[k] === v);
 }
 
+// CLI builds checked for the guarantees below. 0.179.0 was compared with
+// 0.177.4 on the app-server protocol under these overrides: same config keys,
+// one new feature flag that is off, same hook inventory (a SessionStart hook
+// is listed before thread/start and does not run), same skills, MCP and
+// thread/start shapes. Add a build only after the same comparison.
+const TESTED_CLI = new Set(["conduit_scout/0.177.4", "conduit_scout/0.179.0"]);
+
 const digest = data => createHash("sha256").update(data).digest("hex");
 function exists(path) {
   try { lstatSync(path); return true; } catch (e) {
@@ -233,7 +240,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
       case 1:
         // Opening a thread must not execute a session hook before we can
         // inspect its effective hooks. Only admit CLI builds tested for this.
-        if (r.userAgent?.split(" ")[0] !== "conduit_scout/0.177.4") return failWith("cli");
+        if (!TESTED_CLI.has(r.userAgent?.split(" ")[0])) return failWith("cli");
         send({method:"initialized"});
         config();
         break;
