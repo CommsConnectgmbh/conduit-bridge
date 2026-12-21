@@ -1,20 +1,17 @@
-# Release archive
+# Release archive (Cyber Resilience Act, Regulation (EU) 2024/2847)
 
-Cyber Resilience Act (Regulation (EU) 2024/2847): keep every delivered build together with its checksum, source commit and a CycloneDX software bill of materials.
-
-Commit all lock files before building from a clean checkout. Immediately after the build, record the artifacts while tracked files are still clean. Choose a new build-info file for each build. Then archive the same artifacts and lock files. The archive verifies the artifact checksums and compares each lock file byte for byte with the recorded commit.
+Run for every release from a clean checkout of the release commit:
 
 ```sh
-node scripts/build-release.mjs --out <public>
-python3 scripts/cra/release_archive.py record --repo . --out-file <new build-info file> \
-  --artifact <public>/bridge/v3/bridge.tar.gz
-python3 scripts/cra/release_archive.py --product "Conduit Bridge" --version <version> \
-  --build-info <that build-info file> --lock package-lock.json \
-  --artifact <public>/bridge/v3/bridge.tar.gz
+scripts/cra/archive-release.sh /Volumes/Code/Projects/_cra-archiv/conduit-bridge/<version>
 ```
 
-The tool requires Python 3.11 or newer and creates a new archive under `/Volumes/Code/Projects/_cra-archiv/` by default.
+It builds the release and stores, from that one commit: the tarball, `source.tar.gz`
+(`git archive`), `sbom.cdx.json` (CycloneDX, `npm sbom` 11.20.0 from `package-lock.json`),
+`release.txt` and `SHA256SUMS`. Sign and publish the tarball from `<folder>/public`
+(see `RELEASE_SIGNING.md`), so that the published bytes are the archived ones.
 
-The bill of materials is marked `incomplete`: it lists what the given lock files and declarations contain.
-
-Run tests with `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/cra`.
+Limits of the bill of materials: it lists the npm production dependencies in `package-lock.json`.
+Not listed: Node.js itself, code ported into `src/` (see `THIRD-PARTY-NOTICES.md`), the speech
+runtime in `src/speech-runtime.lock.json`, models downloaded at run time, and the
+stepping-stone channel.

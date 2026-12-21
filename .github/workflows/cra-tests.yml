@@ -1,4 +1,4 @@
-name: CRA tests
+name: CRA release archive
 
 on:
   pull_request:
@@ -15,5 +15,16 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Release archive tool
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -v -s scripts/cra
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26.13.1
+          package-manager-cache: false
+      - name: Archive a release and verify it
+        run: |
+          set -euo pipefail
+          scripts/cra/archive-release.sh "$RUNNER_TEMP/archive"
+          cd "$RUNNER_TEMP/archive"
+          sha256sum -c SHA256SUMS
+          cat release.txt
+          node -e 'const b=require("./sbom.cdx.json"); const n=Object.entries(require(process.env.GITHUB_WORKSPACE+"/package-lock.json").packages).filter(([k,v])=>k&&!v.dev).length; console.log("components",b.components.length,"lockfile",n); if(b.components.length!==n||b.bomFormat!=="CycloneDX") process.exit(1)'
+          if "$GITHUB_WORKSPACE/scripts/cra/archive-release.sh" "$RUNNER_TEMP/archive"; then exit 1; else echo "second run refused"; fi
