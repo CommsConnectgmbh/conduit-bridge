@@ -66,7 +66,8 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
   const lastPushTest = new Map();
 
   const configPath = join(dbDir, "automations.json");
-  const gate = createCloudGate({ db, configPath, knownOwners, connectionsOwner: ownerEmail });
+  const gate = createCloudGate({ db, configPath, knownOwners,
+    lastFileOwner: () => automations.lastFileOwner(), connectionsOwner: ownerEmail });
 
   const automations = createAutomations({
     db, emergency, log, localEnabled,

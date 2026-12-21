@@ -18,7 +18,8 @@ test("the app's scheduled Claude pipeline requires a device without local briefi
     if (oldSwitch === undefined) delete process.env.CONDUIT_LOCAL_BRIEFING; else process.env.CONDUIT_LOCAL_BRIEFING = oldSwitch;
     rmSync(dir, { recursive: true, force: true });
   });
-  const { db, kvGet, kvSet, createScheduleSession, insertAssistantPlaceholder, setTurnOrigin, appendAssistant } = await import("../src/db.mjs");
+  const { db, kvGet, kvSet, createScheduleSession, insertAssistantPlaceholder, setTurnOrigin, appendAssistant,
+    ensureSession, latestSessionEmail } = await import("../src/db.mjs");
   const { createPhase4 } = await import("../src/phase4.mjs");
   const modelMarker = join(dir, "model-started");
   const connectorMarker = join(dir, "connector-started");
@@ -186,6 +187,33 @@ echo '{"loggedIn":false}'
     }
   });
 
+  await t.test("a loaded Claude briefing keeps its owner when another account chats", async () => {
+    const otherOwner = "other@example.test";
+    put(config());
+    const p = createPhase4({ dbDir: dir, db, emergency: { active: false }, log: () => {},
+      claudeBin: model, knownOwners: () => [latestSessionEmail()].filter(Boolean), activeTurns: () => 0, maxTurns: 1 });
+    assert.equal(latestSessionEmail(), owner);
+    assert.equal(p.reload().source, "file");
+    ensureSession("other-chat", otherOwner, "Fictional chat");
+    db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?").run(Date.now() + 60_000, "other-chat");
+    assert.equal(latestSessionEmail(), otherOwner);
+    const followup = { kind: "followup", automationId: "briefing", sid: oldChat };
+    assert.equal(p.mayCloud(followup), true);
+    await p.automations.tick();
+    const run = p.automations.status().automations[0].lastRun;
+    assert.equal(run.state, "done");
+    assert.equal(db.prepare("SELECT user_email FROM sessions WHERE id = ?").get(run.sessionId).user_email, owner);
+    assert.equal(existsSync(modelMarker), true);
+    const preflight = { kind: "summary", automationId: "briefing", run: { engine: "claude" } };
+    put(config(local));
+    assert.equal(p.mayCloud(preflight), false);
+    assert.equal(p.mayCloud(followup), false);
+    put(config({}, otherOwner));
+    assert.equal(p.mayCloud(followup), false);
+    rmSync(modelMarker);
+    db.exec("DELETE FROM automation_runs");
+  });
+
   await t.test("a local edit without reload blocks manual, scheduled and retry runs", async () => {
     put(config());
     make().reload();
@@ -254,6 +282,32 @@ echo '{"loggedIn":true}'
       rmSync(connectorMarker);
     }
     assert.equal(existsSync(modelMarker), false);
+  });
+  await t.test("first local delivery is held after reloading the file for another owner", async () => {
+    const otherOwner = "other@example.test";
+    const deliver = join(dir, "first-deliver");
+    const delivered = join(dir, "first-delivered");
+    writeFileSync(deliver, `#!/bin/sh\ncat >> "${delivered}"\n`, { mode: 0o700 });
+    const localConfig = { ...local, deliver: [deliver] };
+    put(config(localConfig));
+    const p = createPhase4({ dbDir: dir, db, emergency: { active: false }, log: () => {},
+      knownOwners: () => [owner, otherOwner], activeTurns: () => 0, maxTurns: 1, localEnabled: true,
+      runLocal: async () => {
+        const result = { ok: true, text: "Fictional summary." };
+        put(config(localConfig, otherOwner));
+        p.reload();
+        return result;
+      } });
+    p.reload();
+    await p.automations.tick();
+    const run = p.automations.status().automations[0].lastRun;
+    assert.equal(p.owner(), otherOwner);
+    assert.equal(run.state, "done");
+    assert.equal(run.summary, "Fictional summary.");
+    assert.equal(db.prepare("SELECT user_email FROM sessions WHERE id = ?").get(run.sessionId).user_email, owner);
+    assert.deepEqual(run.delivery, { telegram: "held", push: "off" });
+    assert.equal(existsSync(delivered), false);
+    db.exec("DELETE FROM automation_runs");
   });
   await t.test("local redelivery and restart delivery require the current chat owner", async () => {
     const deliver = join(dir, "deliver");

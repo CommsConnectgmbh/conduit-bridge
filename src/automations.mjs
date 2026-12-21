@@ -150,6 +150,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
   // when the app switches the briefing off meanwhile (3.9.0): it ends with
   // the settings it started with instead of failing half way.
   let lastConfig = null;
+  let lastFileOwner = null;
   let running = 0;
   const cfgOf = () => loaded.config || lastConfig;
   const active = new Set(); // process handles of running stages
@@ -197,6 +198,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
 
   function reload() {
     loaded = loadAutomationsConfig(configPath, { knownOwners: deps.knownOwners() });
+    if (loaded.enabled) lastFileOwner = loaded.config.owner;
     if (loaded.config?.automations.some((a) => a.engine === "local")) deps.noteLocal?.();
     // No file: the briefing set up in the app (3.9.0), if there is one. A file
     // that exists but is rejected stays rejected; the app never overrides it.
@@ -315,13 +317,13 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
     try { return { open: deps.todos.openCount(cfgOf().owner) }; } catch { return null; }
   }
 
-  async function deliver(a, r, { header, summary, fullText, resumed = false }) {
-    const payload = deliveryPayload({ automation: a, run: r, header, summary, fullText, appHint: "Details in Conduit", todos: todoCounts() });
-    if (stopped()) {
+  async function deliver(a, r, { header, summary, fullText, checkEligibility = false }) {
+    if (stopped() || (checkEligibility && !mayResumeDelivery(r))) {
       r.delivery = { telegram: a.deliver ? "held" : "off", push: a.push ? "held" : "off" };
       save(r);
       return;
     }
+    const payload = deliveryPayload({ automation: a, run: r, header, summary, fullText, appHint: "Details in Conduit", todos: todoCounts() });
     r.delivery = { telegram: a.deliver ? "pending" : "off", push: a.push ? "pending" : "off" };
     r.deliveryStarted = true;
     save(r);
@@ -342,7 +344,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
     if (a.push) {
       // A stop during the Telegram step ends the whole delivery, even if the
       // stop was released again before that process ended.
-      if (stopped() || haltedByStop || (resumed && !mayResumeDelivery(r))) r.delivery.push = "held";
+      if (stopped() || haltedByStop || (checkEligibility && !mayResumeDelivery(r))) r.delivery.push = "held";
       else {
         let res = "failed";
         const ac = new AbortController();
@@ -491,7 +493,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
       // earlier); same write as the state, so a crash here resumes it.
       r.deliveryStarted = false;
       save(r);
-      await deliver(a, r, { header: renderHeader(sources), summary: r.summary, fullText: s.text });
+      await deliver(a, r, { header: renderHeader(sources), summary: r.summary, fullText: s.text, checkEligibility: r.engine === "local" });
       r.state = "done";
       r.endedAt = now();
       save(r);
@@ -532,7 +534,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
           } else {
             const fullText = a.deliverFull && deps.fullText ? await deps.fullText(r) : null;
             if (!mayResumeDelivery(r)) continue;
-            await deliver(a, r, { header: r.header ? renderHeader(r.header.sources) : "", summary: r.summary || "", fullText, resumed: true });
+            await deliver(a, r, { header: r.header ? renderHeader(r.header.sources) : "", summary: r.summary || "", fullText, checkEligibility: true });
             r.state = "done"; r.endedAt = r.endedAt ?? now(); save(r);
           }
         } finally { Q.unlock.run(a.id, row.id); }
@@ -611,6 +613,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
 
   return {
     get enabled() { return loaded.enabled; },
+    lastFileOwner: () => lastFileOwner,
     reload,
     sweep,
     tick,
@@ -696,7 +699,7 @@ export function createAutomations({ db, configPath, workDir, emergency, log = ()
           // so a crash leaves them to the sweep ("unknown"); the owner can
           // simply resend again.
           const fullText = a.deliverFull && deps.fullText ? await deps.fullText(r) : null;
-          if (mayResumeDelivery(r)) await deliver(a, r, { header: r.header ? renderHeader(r.header.sources) : "", summary: r.summary, fullText, resumed: true });
+          if (mayResumeDelivery(r)) await deliver(a, r, { header: r.header ? renderHeader(r.header.sources) : "", summary: r.summary, fullText, checkEligibility: true });
         } finally {
           Q.unlock.run(a.id, r.id);
         }

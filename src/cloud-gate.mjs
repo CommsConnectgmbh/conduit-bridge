@@ -4,8 +4,10 @@ import { hasClaudeScheduleTurn, kvGet, kvSet, lastLocalModel } from "./db.mjs";
 const HISTORY = "automation.local.history";
 const sameOwner = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
 
-export function createCloudGate({ db, configPath, knownOwners, connectionsOwner }) {
-  const read = () => loadAutomationsConfig(configPath, { knownOwners: knownOwners() });
+export function createCloudGate({ db, configPath, knownOwners, lastFileOwner, connectionsOwner }) {
+  const read = (acceptedOwner) => loadAutomationsConfig(configPath, {
+    knownOwners: [...knownOwners(), ...(acceptedOwner ? [acceptedOwner] : [])],
+  });
   const session = (sid) => db.prepare(
     "SELECT user_email, engine, automation_id FROM sessions WHERE id = ? AND origin = 'schedule'"
   ).get(sid);
@@ -27,7 +29,8 @@ export function createCloudGate({ db, configPath, knownOwners, connectionsOwner 
 
   function mayCloud({ kind, automationId, run, sid }) {
     try {
-      const loaded = read();
+      const acceptedOwner = lastFileOwner();
+      const loaded = read(acceptedOwner);
       const cfg = loaded.config;
       if (cfg?.automations.some((a) => a.engine === "local")) noteLocal();
       if (loaded.reason === "not_configured" && hasLocalHistory()) return false;
@@ -41,7 +44,8 @@ export function createCloudGate({ db, configPath, knownOwners, connectionsOwner 
       if (kind === "followup" && (!chat || !hasClaudeScheduleTurn(sid))) return false;
       if ((kind === "summary" || kind === "connector") && run?.engine !== "claude") return false;
       // The summary preflight can run before a chat exists, on an unpaired bridge.
-      const owner = chat?.user_email || connectionsOwner() || (kind === "summary" ? knownOwners()[0] : null);
+      const owner = chat?.user_email || connectionsOwner() ||
+        (kind === "summary" ? ((cfg && acceptedOwner) || knownOwners()[0]) : null);
       if (cfg) {
         if (!sameOwner(owner, cfg.owner)) return false;
         // Check has no run or automation. It must also respect a mixed file.
@@ -56,7 +60,7 @@ export function createCloudGate({ db, configPath, knownOwners, connectionsOwner 
   function mayDeliverLocal(sid, deliveryOwner) {
     try {
       const owner = sid && session(sid)?.user_email;
-      return sameOwner(owner, read().config?.owner) && sameOwner(owner, deliveryOwner);
+      return sameOwner(owner, read(lastFileOwner()).config?.owner) && sameOwner(owner, deliveryOwner);
     } catch { return false; }
   }
 
