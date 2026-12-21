@@ -32,12 +32,23 @@ function trusted(config) {
     config.web_search === "disabled" && config.mcp_servers != null &&
     Object.keys(config.mcp_servers).length === 0 && !Object.keys(config.plugins || {}).length &&
     Object.keys(isolated).every(k=>config.features?.[k] === false) &&
+    // Account switching (0.179.0) cannot be overridden with -c, so a profile
+    // that turns it on is refused here, before and after thread start.
+    [undefined,false].includes(config.features?.chatgpt_account_switching) &&
     !config.instructions && !config.developer_instructions && !config.model_instructions_file &&
     !config.compact_prompt && !config.experimental_compact_prompt_file &&
     Array.isArray(config.notify) && config.notify.length === 0 &&
     config.analytics?.enabled === false &&
     Object.entries(telemetry).every(([k,v]) => config.otel?.[k] === v);
 }
+
+// CLI builds checked for the guarantees below. 0.179.0 was compared with
+// 0.177.4 on the app-server protocol under these overrides: same config keys,
+// one new feature flag, account switching, which trusted() requires off; same
+// hook inventory (a SessionStart hook is listed before thread/start and before
+// thread/resume and runs only at turn/start, after both checks); same skills,
+// MCP and thread/start shapes. Add a build only after the same comparison.
+const TESTED_CLI = new Set(["conduit_scout/0.177.4", "conduit_scout/0.179.0"]);
 
 const digest = data => createHash("sha256").update(data).digest("hex");
 function exists(path) {
@@ -233,7 +244,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
       case 1:
         // Opening a thread must not execute a session hook before we can
         // inspect its effective hooks. Only admit CLI builds tested for this.
-        if (r.userAgent?.split(" ")[0] !== "conduit_scout/0.177.4") return failWith("cli");
+        if (!TESTED_CLI.has(r.userAgent?.split(" ")[0])) return failWith("cli");
         send({method:"initialized"});
         config();
         break;

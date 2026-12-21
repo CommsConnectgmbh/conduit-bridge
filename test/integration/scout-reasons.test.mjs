@@ -37,13 +37,22 @@ const config={model_provider:"openai",openai_base_url:"https://chatgpt.com/backe
   project_doc_max_bytes:0,web_search:"disabled",mcp_servers:{},notify:[],analytics:{enabled:false},
   otel:{exporter:"none",trace_exporter:"none",metrics_exporter:"none",log_user_prompt:false,log_agent_responses:false,log_sse_deltas:false,log_guardian_assessments:false},
   features:{apps:false,plugins:false,memories:false,shell_tool:false,unified_exec:false,shell_snapshot:false,view_image:false,image_generation:false,multi_agent:false,multi_agent_v2:false,tool_suggest:false,remote_plugin:false}};
+let configReads=0, threadMethod=null;
 createInterface({input:process.stdin}).on("line",line=>{
   const m=JSON.parse(line), state=plan(), home=process.env.CODEX_HOME;
   const reply=result=>out({id:m.id,result});
   if(state==="crash")process.exit(0);
   if(state==="silent")return;
-  if(m.method==="initialize")reply({userAgent:state==="cli"?"conduit_scout/0.177.40":"conduit_scout/0.177.4"});
-  if(m.method==="config/read")reply({config:state==="setup"?{...config,openai_base_url:"https://wrong.invalid"}:config});
+  // late|off + Start|Resume + 177|179: account switching appears only after the thread method (late) or never (off).
+  const lateCase=/^(late|off)(Start|Resume)(177|179)$/.exec(state);
+  if(m.method==="initialize")reply({userAgent:{cli:"conduit_scout/0.177.40",v178:"conduit_scout/0.178.0",v179:"conduit_scout/0.179.0",v1790:"conduit_scout/0.179.00",v179off:"conduit_scout/0.179.0",v179on:"conduit_scout/0.179.0"}[state]||(lateCase?.[3]==="179"?"conduit_scout/0.179.0":"conduit_scout/0.177.4")});
+  if(m.method==="config/read"){
+    configReads++;
+    // 0.179.0 reports the account-switching flag; 0.177.4 only echoes it from a profile.
+    const on=state==="v179on"||state==="switchOn"||(lateCase?.[1]==="late"&&threadMethod!==null);
+    const features=state==="v179off"||lateCase||on?{...config.features,chatgpt_account_switching:on}:config.features;
+    reply({config:state==="setup"?{...config,openai_base_url:"https://wrong.invalid"}:{...config,features}});
+  }
   if(m.method==="mcpServerStatus/list")reply({data:[]});
   if(m.method==="skills/list")reply({data:[{skills:[],errors:[]}]});
   if(m.method==="hooks/list"){
@@ -59,8 +68,12 @@ createInterface({input:process.stdin}).on("line",line=>{
     if(state==="mutateProfile")writeFileSync(home+"/AGENTS.md","late rules");
     reply({accountId:"one"});
   }
-  if(m.method==="thread/start")reply({thread:{id:"thread"},modelProvider:"openai"});
+  if(m.method==="thread/start"||m.method==="thread/resume"){
+    if(lateCase){threadMethod=m.method;writeFileSync(home+"/thread-method",m.method);}
+    reply({thread:{id:"thread"},modelProvider:"openai"});
+  }
   if(m.method==="turn/start"){
+    if(lateCase)writeFileSync(home+"/turn-started","");
     reply({turn:{id:"turn"}});
     const error=state==="limit"?{message:"Private text of the CLI",codexErrorInfo:"usageLimitExceeded"}:{message:"Private text of the CLI",codexErrorInfo:"other"};
     out({method:"turn/completed",params:{threadId:"thread",turn:{id:"turn",status:"failed",error}}});
@@ -174,6 +187,23 @@ test("access refusal carries exactly one coarse reason, never with scoutLocks of
       setPlan("business");
       assert.equal((await reasonOf(c,uuid())).business,true,"recovered after " + state);
     }
+    // Admitted builds: 0.177.4 and 0.179.0, checked against each other on the
+    // app-server protocol. Anything between or beside them is refused.
+    setPlan("v179");
+    assert.deepEqual(await reasonOf(c,uuid()),{ ok:true, business:true },"0.179.0");
+    for (const state of ["v178","v1790"]) {
+      setPlan(state);
+      assert.deepEqual(await reasonOf(c,uuid()),{ ok:true, business:false, reason:"cli" },state);
+    }
+    // Account switching (new in 0.179.0) must stay off; a profile that turns
+    // it on is refused on either build.
+    setPlan("v179off");
+    assert.deepEqual(await reasonOf(c,uuid()),{ ok:true, business:true },"0.179.0, switching off");
+    for (const state of ["v179on","switchOn"]) {
+      setPlan(state);
+      assert.deepEqual(await reasonOf(c,uuid()),{ ok:true, business:false, reason:"setup" },state);
+    }
+    setPlan("business");
     // Chat not eligible: not a UUID, missing id, discarded draft, bound elsewhere.
     assert.deepEqual(await reasonOf(c,"not-a-uuid"),{ ok:true, business:false, reason:"chat" });
     assert.deepEqual(await reasonOf(c,""),{ ok:true, business:false, reason:"chat" });
@@ -477,4 +507,27 @@ test("a used-up allowance is named by one fixed sentence; the CLI's own error te
   });
   assert.deepEqual(await run("limit"),{ message:"Scout: Codex usage limit reached.", lost:false });
   assert.deepEqual(await run("otherFailure"),{ message:"Scout could not complete the Codex turn.", lost:false });
+});
+
+test("account switching turned on after thread/start or thread/resume stops the turn before turn/start, on both builds", { skip:!POSIX, timeout:60_000 }, async () => {
+  const run = (state,resumeId) => new Promise(resolve => {
+    setPlan(state);
+    const env = { PATH:process.env.PATH, HOME:join(dir,"home"), CODEX_HOME:join(dir,"switch-" + state) };
+    rmSync(env.CODEX_HOME,{ recursive:true, force:true });
+    mkdirSync(env.CODEX_HOME,{ recursive:true });
+    const seen = () => ({ method:existsSync(join(env.CODEX_HOME,"thread-method")) ? readFileSync(join(env.CODEX_HOME,"thread-method"),"utf8") : null,
+      turn:existsSync(join(env.CODEX_HOME,"turn-started")) });
+    guardedScoutStart(bin,dir,env,{ prompt:"x", sandbox:"read-only", bind:() => true, ...(resumeId ? { resumeId } : {}),
+      hooks:{ onLine() {}, onActivity() {}, onClose:() => resolve({ message:"closed", ...seen() }), onFailure:message => resolve({ message, ...seen() }) } });
+  });
+  for (const build of ["177","179"]) {
+    for (const [kind,resumeId,method] of [["Start",null,"thread/start"],["Resume","thread","thread/resume"]]) {
+      // Turned on after the thread method: refused before turn/start.
+      assert.deepEqual(await run("late" + kind + build,resumeId),
+        { message:"Scout could not confirm the Codex Business session and destination.", method, turn:false }, "late " + kind + " " + build);
+      // Same setup, switching stays off: the turn is sent.
+      assert.deepEqual(await run("off" + kind + build,resumeId),
+        { message:"Scout could not complete the Codex turn.", method, turn:true }, "off " + kind + " " + build);
+    }
+  }
 });
