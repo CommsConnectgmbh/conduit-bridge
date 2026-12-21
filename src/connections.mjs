@@ -112,19 +112,25 @@ export function createConnections({ db, log = () => {}, now = Date.now, deps }) 
     return { ...DEFAULT_BRIEFING };
   }
 
-  async function collectOne(r, { register: outer } = {}) {
+  async function collectOne(r, { register: outer, automationId, run, kind = "connector" } = {}) {
     const conn = { ...r, sourceId: sourceIdOf(r.id) };
     const at = now();
     const register = (h, on) => { if (on) handles.add(h); else handles.delete(h); outer?.(h, on); };
     if (stoppedNow()) return null;
+    const unavailable = (error) => ({ id: conn.sourceId, title: r.title, status: "error", count: null, newCount: null, fetchedAt: new Date(at).toISOString(), text: "", error });
     let src;
     try {
       if (r.kind === "ics") src = await icsSource({ ...conn, secret: r.secret }, { tz: tz(), now: at, register });
       else if (r.kind === "github") src = await githubSource(conn, { ghBin: deps.ghBin, env: deps.env, now: at, register });
       else if (APPLE_KINDS.includes(r.kind)) src = await appleSource(conn, { kind: r.kind, tz: tz(), now: at, register, env: deps.env, available: appleOn(), ...(deps.appleBin ? { bin: deps.appleBin } : {}) });
-      else src = await connectorSource(conn, { bin: deps.claudeBin, tz: tz(), configDir: deps.connectorConfigDir, workDir: deps.workDir, env: deps.env, now: at, register, stopped: stoppedNow });
+      else {
+        const mayCloud = () => deps.mayCloud?.({ kind, automationId, run }) === true;
+        const opts = { bin: deps.claudeBin, tz: tz(), configDir: deps.connectorConfigDir, workDir: deps.workDir, env: deps.env, now: at, register, stopped: stoppedNow, mayCloud };
+        if (mayCloud()) src = await connectorSource(conn, opts);
+        else src = unavailable("Claude connector blocked by briefing configuration");
+      }
     } catch (e) {
-      src = { id: conn.sourceId, title: r.title, status: "error", count: null, newCount: null, fetchedAt: new Date(at).toISOString(), text: "", error: "collect failed" };
+      src = unavailable("collect failed");
       log("error", "connection_collect_crashed", { kind: r.kind, err: String(e?.message || e).slice(0, 120) });
     }
     // Removed or switched off while it was read: its result is dropped, so
@@ -155,11 +161,8 @@ export function createConnections({ db, log = () => {}, now = Date.now, deps }) 
       };
     },
 
-    /** Sources of every enabled connection, one after the other. `localOnly`
-     *  (a briefing written by the local model): the claude.ai connectors are
-     *  read by a Claude process, so they are not read at all and reported as
-     *  unavailable, never as "nothing new". */
-    async extraSources({ register, localOnly = false } = {}) {
+    /** Sources of every enabled connection, one after the other. */
+    async extraSources({ register, automationId, run } = {}) {
       const out = [];
       for (const listed of q.all.all()) {
         if (stoppedNow()) break;
@@ -167,11 +170,7 @@ export function createConnections({ db, log = () => {}, now = Date.now, deps }) 
         // earlier one was read means not read at all.
         const r = q.get.get(listed.id);
         if (!r || !r.enabled || !kindOn(r.kind)) continue;
-        if (localOnly && CONNECTOR_KINDS.includes(r.kind)) {
-          out.push({ connId: r.id, src: { id: sourceIdOf(r.id), title: r.title, status: "error", count: null, newCount: null, fetchedAt: new Date(now()).toISOString(), text: "" } });
-          continue;
-        }
-        const src = await collectOne(r, { register });
+        const src = await collectOne(r, { register, automationId, run });
         if (src) out.push({ connId: r.id, src });
       }
       // Once more at the end: a connection removed or switched off while a
@@ -246,7 +245,7 @@ export function createConnections({ db, log = () => {}, now = Date.now, deps }) 
       // Throttled only after a read that worked: a retry right after fixing a
       // problem (signing in, say) always goes through.
       if (now() - (lastCheck.get(id) || 0) < 10_000) return { ok: false, error: "throttled" };
-      const src = await collectOne(r);
+      const src = await collectOne(r, { kind: "check" });
       if (src && src.status !== "error") lastCheck.set(id, now());
       if (!src) {
         if (stoppedNow()) return { ok: false, error: "emergency" };

@@ -224,7 +224,7 @@ EOF
   const legacy = join(dir, "legacy");
   mkdirSync(legacy);
   const repo = fileURLToPath(new URL("../../", import.meta.url));
-  const source = execFileSync("git", ["archive", "1890b5a", "src"], { cwd: repo, maxBuffer: 8 * 1024 * 1024 });
+  const source = execFileSync("git", ["archive", "2a635c3", "src"], { cwd: repo, maxBuffer: 8 * 1024 * 1024 });
   execFileSync("tar", ["xf", "-"], { cwd: legacy, input: source });
   execFileSync(process.execPath, ["--input-type=module", "-e", `
     import { db, createScheduleSession, insertUserMessage, insertAssistantPlaceholder, setTurnOrigin, appendAssistant } from "./src/db.mjs";
@@ -365,6 +365,16 @@ test("scheduled briefing end to end, follow-up, profile check, emergency stop, s
   assert.match(lines(fakeLog).at(-1).stdin, /Old fictional answer/);
   const legacyMessages = await c.call("GET", `/api/sessions/${SID_OLD_CLAUDE}/messages`);
   assert.equal(legacyMessages.body.messages.find((m) => m.id === "a-old").content, "Follow-up answer.");
+  const configFile = join(dir, "db", "automations.json");
+  const savedConfig = readFileSync(configFile, "utf8");
+  const localConfig = JSON.parse(savedConfig);
+  Object.assign(localConfig.automations[0], { engine: "local", localModel: "synthetic:1b" });
+  writeFileSync(configFile, JSON.stringify(localConfig));
+  const processCount = lines(fakeLog).length;
+  await legacy.send({ type: "prompt", content: "Fictional question after change", userMessageId: "u-local-edit", assistantMessageId: "a-local-edit" });
+  assert.equal((await legacy.waitFor(isTerminal("a-local-edit"), "fresh configuration blocks follow-up")).type, "error");
+  assert.equal(lines(fakeLog).length, processCount);
+  writeFileSync(configFile, savedConfig);
   await legacy.close();
   const files = readdirSync(journalDir).filter((n) => n.startsWith("Conduit-Journal-"));
   const all = files.map((n) => readFileSync(join(journalDir, n), "utf8")).join("\n");
@@ -404,6 +414,12 @@ sleep 2
 case "$2" in prs) echo '[{"url":"https://github.com/acme/app/pull/7","title":"Fix login","repository":{"nameWithOwner":"acme/app"},"updatedAt":"2026-11-27T10:00:00Z","number":7}]';; *) echo '[]';; esac
 `);
   chmodSync(join(ghDir, "gh"), 0o700);
+  // An earlier step edited the file to engine=local, which the bridge remembers
+  // for good. This step is about a device that never ran a local briefing.
+  const { DatabaseSync } = await import("node:sqlite");
+  const store = new DatabaseSync(join(dir, "db", "db.sqlite"));
+  store.prepare("DELETE FROM bridge_kv WHERE key = 'automation.local.history'").run();
+  store.close();
   bridge = await startBridge({ PATH: `${ghDir}:${process.env.PATH}`, TZ: "UTC" });
   const c = await pairedClient();
   let st = await c.call("GET", "/api/automations");

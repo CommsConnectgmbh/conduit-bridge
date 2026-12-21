@@ -12,7 +12,6 @@ import { join } from "node:path";
 import { createAutomations } from "../src/automations.mjs";
 import { promisify } from "node:util";
 import { contextFor, isLocalModelName, runIsolatedLocal } from "../src/isolated-local.mjs";
-import { followUpEngine } from "../src/schedule-engine.mjs";
 
 const SHOW = { details: { parameter_size: "11.9B" }, capabilities: ["completion"],
   model_info: { "general.architecture": "gemma4", "gemma4.context_length": 131072 } };
@@ -152,18 +151,6 @@ test("stop and deadline end the request and keep nothing", async () => {
   failed(await run({ lines: [say("half")], hang: true }, { args: { deadlineMs: 20 } }), "summarize_timeout", "aborted");
   const early = await run({}, { onHandle: (h, on) => { if (on) h.stop(); } });
   failed(early, "stopped", "aborted"); assert.equal(sent(early), false);
-});
-
-test("local provenance takes precedence, including an unnamed local model", () => {
-  const local = { engine: "local", localModel: "new:1b" }, claude = { engine: "claude", localModel: null };
-  const L = (model) => ({ engine: "local", model }), C = { engine: "claude" };
-  for (const [input, want] of [
-    [{}, C], [{ automation: claude }, C], [{ automation: local }, L("new:1b")],
-    [{ localUsed: "old:1b", automation: claude }, L("old:1b")], [{ localUsed: "old:1b", rejected: true }, L("old:1b")],
-    [{ localUsed: "", remembered: "r:1b" }, L("r:1b")], [{ localUsed: "" }, L("")], [{ pinned: "", automation: claude }, L("")],
-    [{ remembered: "r:1b" }, L("r:1b")], [{ remembered: "r:1b", rejected: true }, L("r:1b")],
-    [{ rejected: true }, { engine: null, reason: "config" }],
-  ]) assert.deepEqual(followUpEngine(input), want, JSON.stringify(input));
 });
 
 test("a cloud-backed chat response keeps no text", async () => {

@@ -275,7 +275,7 @@ ptest("automations: the connections are added to a file briefing's sources", asy
   chmodSync(path, 0o600);
   const seen = [];
   const a = createAutomations({ db, configPath: path, workDir: join(dir, "w"), emergency: { active: false }, now: () => NOW,
-    deps: { knownOwners: () => [OWNER], capacity: () => true, push: async () => "off", connectionsOwner: () => OWNER,
+    deps: { knownOwners: () => [OWNER], capacity: () => true, push: async () => "off", mayCloud: () => true, connectionsOwner: () => OWNER,
       extraSources: async () => [{ id: "c-abc", title: "Calendar", status: "ok", count: 1, newCount: null, fetchedAt: "2026-11-28T06:00:00Z", text: "09:00 Dentist" }, { id: "mail", title: "dup", status: "ok", count: 0, newCount: null, fetchedAt: "x", text: "" }],
       summarize: async (x) => { seen.push(x.prompt); return { ok: true, sessionId: "s", messageId: "m", text: "S.\n---\nD.", usage: null, durationMs: 1 }; } } });
   a.reload(); a.sweep();
@@ -380,7 +380,7 @@ ptest("switching the app briefing off during its run lets that run finish with t
   const cfg = { owner: OWNER, tz: TZ, push: null, alerts: null, automations: [{ id: "briefing", title: "Morning briefing", schedule: { time: "06:00", days: [1, 2, 3, 4, 5, 6, 7] }, prompt: "x", collect: null, deliver: null, deliverFull: false, push: false, windowMs: 6 * 3600000 }] };
   let a;
   a = createAutomations({ db, configPath: join(dir, "none.json"), workDir: join(dir, "w"), emergency: { active: false }, now: () => NOW,
-    deps: { knownOwners: () => [OWNER], capacity: () => true, push: async () => "off", builtinConfig: () => (on ? cfg : null), connectionsOwner: () => OWNER,
+    deps: { knownOwners: () => [OWNER], capacity: () => true, push: async () => "off", mayCloud: () => true, builtinConfig: () => (on ? cfg : null), connectionsOwner: () => OWNER,
       extraSources: async () => { on = false; a.reload(); return [{ id: "c-1", title: "Cal", status: "ok", count: 1, newCount: null, fetchedAt: "2026-11-28T05:00:00Z", text: "x" }]; },
       summarize: async () => { assert.equal(a._config()?.tz, TZ, "the running briefing still sees its config"); return { ok: true, sessionId: "s", messageId: "m", text: "S.\n---\nD.", usage: null, durationMs: 1 }; } } });
   a.reload(); a.sweep();
@@ -509,7 +509,7 @@ ptest("connections never go into a briefing of another account than the bridge o
   let asked = 0;
   const prompts = [];
   const a = createAutomations({ db, configPath: path, workDir: join(dir, "w"), emergency: { active: false }, now: () => NOW,
-    deps: { knownOwners: () => [OTHER], capacity: () => true, push: async () => "off", connectionsOwner: () => OWNER,
+    deps: { knownOwners: () => [OTHER], capacity: () => true, push: async () => "off", mayCloud: () => true, connectionsOwner: () => OWNER,
       extraSources: async () => { asked++; return [{ id: "c-secret", title: "Owner's calendar", status: "ok", count: 1, newCount: null, fetchedAt: "x", text: "PRIVATE" }]; },
       summarize: async (x) => { prompts.push(x.prompt); return { ok: true, sessionId: "s", messageId: "m", text: "S.\n---\nD.", usage: null, durationMs: 1 }; } } });
   a.reload(); a.sweep();
@@ -567,17 +567,4 @@ test("the claude.ai connectors are switched off only by CONDUIT_CONNECTORS=0", a
   assert.ok(st.kinds.some((k) => k.kind === "ics") && st.kinds.some((k) => k.kind === "github"));
   const on = store({ connectorsEnabled: true });
   assert.ok((await on.c.status()).kinds.some((k) => k.kind === "gmail"));
-});
-
-test("a local briefing never starts Claude for the claude.ai connectors and says they were not read", async () => {
-  // "claude" would be spawned by connectorSource; a path that cannot exist would show up as a stored error.
-  const { c, db, logs } = store({ claudeBin: "/nonexistent/claude" });
-  for (const kind of ["gmail", "outlook_mail", "outlook_calendar"]) await c.add({ kind });
-  const off = (await c.add({ kind: "gmail", title: "Off" })).connection;
-  c.update(off.id, { enabled: false });
-  const src = await c.extraSources({ localOnly: true });
-  assert.deepEqual(src.map((s) => [s.title, s.status, s.text, s.count, "tasks" in s]).sort(),
-    ["Gmail", "Outlook calendar", "Outlook mail"].map((t) => [t, "error", "", null, false]));
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM connections WHERE last_at IS NOT NULL").get().n, 0, "no read happened");
-  assert.ok(!logs.some((l) => l[1] === "connection_collected"));
 });

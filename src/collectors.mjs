@@ -397,6 +397,7 @@ export async function connectorSource(conn, opts) {
   // Checked again right before Claude starts: the emergency stop may have
   // come while the sign-in was read.
   if (opts.stopped?.()) return { ...errorSource(id, title, at, "stopped"), stopped: true };
+  if (opts.mayCloud && !opts.mayCloud()) return errorSource(id, title, at, "Claude connector blocked by briefing configuration");
   const r = await (opts.runFn || runConnector)({ ...opts, kind: conn.kind, now: at });
   if (!r.ok) return { ...errorSource(id, title, at, r.why), signedOut: !!r.signedOut };
   let count = null, data = r.data;

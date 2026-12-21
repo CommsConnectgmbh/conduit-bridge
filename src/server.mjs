@@ -52,7 +52,7 @@ import { PLAYER_ID } from "./sonos.mjs";
 import { createPhase4 } from "./phase4.mjs";
 import { runIsolatedClaude } from "./isolated-claude.mjs";
 import { followUpPrompt } from "./automation-text.mjs";
-import { getAssistantTurn, sessionOrigin, setTurnOrigin, setTurnEnd, kvGet, kvSet, reserveScoutSession, liveScoutIds } from "./db.mjs";
+import { getAssistantTurn, hasClaudeScheduleTurn, lastLocalModel, sessionOrigin, setTurnOrigin, setTurnEnd, kvGet, kvSet, reserveScoutSession, liveScoutIds } from "./db.mjs";
 import { createClaudeLogin } from "./claude-login.mjs";
 import { createTodos } from "./todos.mjs";
 import { createScoutNotify } from "./scout-notify.mjs";
@@ -3705,12 +3705,6 @@ function handleScheduleFollowUp(rt, sid, email, msg, send) {
   if (activeTurnCount() >= MAX_CONCURRENT_TURNS) return reject("The bridge is busy with other tasks. Please try again in a moment.");
   const sess = getSession(sid, email);
   if (!sess) return reject("Session conflict (belongs to a different account).");
-  const choice = phase4?.followUp(sid, sessionOrigin(sid).automationId);
-  if (choice?.engine !== "claude") {
-    if (choice?.reason === "local_follow_up") return reject("Rückfragen zu lokal gebundenen Briefing-Chats sind deaktiviert.");
-    if (choice?.reason === "claude_origin") return reject("Rückfrage abgelehnt: In diesem Briefing-Chat ist keine Claude-Antwort gespeichert.");
-    return reject("Rückfrage abgelehnt: Die Briefing-Konfiguration konnte nicht geprüft werden.");
-  }
   const all = (listMessages(sid, email) || []).filter((m) => m.content && (m.role === "user" || m.role === "assistant"));
   const history = [];
   let size = 0;
@@ -3718,6 +3712,12 @@ function handleScheduleFollowUp(rt, sid, email, msg, send) {
     const content = all[i].content.slice(0, FOLLOW_UP_HISTORY_CHARS - size);
     size += content.length;
     history.unshift({ role: all[i].role, content });
+  }
+  // The remaining setup and process start are synchronous.
+  if (!phase4?.mayCloud({ kind: "followup", automationId: sessionOrigin(sid).automationId, sid })) {
+    if (sess.engine === "local" || lastLocalModel(sid) !== null) return reject("Rückfragen zu lokal gebundenen Briefing-Chats sind deaktiviert.");
+    if (!hasClaudeScheduleTurn(sid)) return reject("Rückfrage abgelehnt: In diesem Briefing-Chat ist keine Claude-Antwort gespeichert.");
+    return reject("Rückfrage abgelehnt: Die Briefing-Konfiguration konnte nicht geprüft werden.");
   }
   const model = process.env.CLAUDE_MODEL || null;
   const userMsgId = msg.userMessageId || cryptoRandom();
@@ -4002,6 +4002,7 @@ if (PAIR_OWNER_EMAIL && process.platform !== "win32" && CLAUDE_ENGINE.isAvailabl
       claudeBin: CLAUDE_BIN, ghBin: findGh(), connectorConfigDir: connectorDir, workDir, env: process.env,
       connectorsEnabled: process.env.CONDUIT_CONNECTORS !== "0",
       tz: () => phase4?.tz() || null, connectorLogin,
+      mayCloud: (request) => phase4?.mayCloud(request),
       onRemoved: (sourceId) => todos?.closeSource(PAIR_OWNER_EMAIL, sourceId),
       stopped: () => emergency.active === true,
     } });

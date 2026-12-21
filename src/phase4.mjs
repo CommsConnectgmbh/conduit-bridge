@@ -12,16 +12,16 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  appendAssistant, createScheduleSession, listMessages, insertAssistantPlaceholder, insertUserMessage, kvGet, kvSet, lastLocalModel, setMessageStatus,
-  hasClaudeScheduleTurn, pinScheduleChat, pinScheduleChats, scheduleLocalModel, setTurnEnd, setTurnOrigin, savePushSubscription, deletePushSubscription, deletePushEndpoint, pushSubscriptionsForDevice,
-  pushSubscriptionsForOwner, recordPushResult, sessionOwner, turnsBetween, turnMetaSince,
+  appendAssistant, createScheduleSession, listMessages, insertAssistantPlaceholder, insertUserMessage, kvGet, kvSet, setMessageStatus,
+  setTurnEnd, setTurnOrigin, savePushSubscription, deletePushSubscription, deletePushEndpoint, pushSubscriptionsForDevice,
+  pushSubscriptionsForOwner, recordPushResult, turnsBetween, turnMetaSince,
 } from "./db.mjs";
 import { createAutomations } from "./automations.mjs";
 import { runIsolatedClaude } from "./isolated-claude.mjs";
 import { runIsolatedLocal } from "./isolated-local.mjs";
 import { b64u, generateVapidPrivateKey, sendPush, validateSubscription, vapidKeys } from "./webpush.mjs";
 import { addDays, dayBounds, localDate, systemZone } from "./schedule-time.mjs";
-import { followUpEngine } from "./schedule-engine.mjs";
+import { createCloudGate } from "./cloud-gate.mjs";
 import { FAILURE_SUMMARY } from "./automation-text.mjs";
 import { splitTodos } from "./todos.mjs";
 import { DELIVER_TIMEOUT_MS, commandEnv, runCommand } from "./automation-commands.mjs";
@@ -65,104 +65,55 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
   let vapid = { keys: null, reason: "not_configured" };
   const lastPushTest = new Map();
 
-  const localSetting = process.env.CONDUIT_LOCAL_BRIEFING !== undefined;
-  const localHistoryKey = "automation.local.history";
-  const localKey = (owner, id) => "automation.local.owner:" + JSON.stringify([owner.toLowerCase(), id]);
+  const configPath = join(dbDir, "automations.json");
+  const gate = createCloudGate({ db, configPath, knownOwners, connectionsOwner: ownerEmail });
 
   const automations = createAutomations({
     db, emergency, log, localEnabled,
-    configPath: join(dbDir, "automations.json"),
+    configPath,
     workDir: join(dbDir, "automations-work"),
     deps: {
       knownOwners,
       capacity: () => activeTurns() + summarizing < maxTurns,
       summarize,
       todos,
-      builtinConfig: connections ? builtinConfig : null,
+      mayCloud: gate.mayCloud,
+      mayDeliverLocal: gate.mayDeliverLocal,
+      noteLocal: gate.noteLocal,
+      builtinConfig: connections ? () => gate.hasLocalHistory() ? null : connections.builtinConfig(ownerEmail()) : null,
       extraSources: connections ? (o) => connections.extraSources(o) : null,
       connectionsOwner: () => ownerEmail(),
       push: pushToOwner,
       // The stored answer of a run, for a delivery resumed after a restart.
       fullText: async (run) => {
-        if (!run.owner || !run.sessionId || !run.messageId) return null;
-        const sidOwner = sessionOwner(run.sessionId);
-        if (sidOwner?.toLowerCase() !== run.owner) return null;
-        const m = (listMessages(run.sessionId, sidOwner) || []).find((x) => x.id === run.messageId);
+        const cfg = config();
+        if (!cfg || !run.sessionId || !run.messageId) return null;
+        const m = (listMessages(run.sessionId, cfg.owner) || []).find((x) => x.id === run.messageId);
         return m?.content || null;
       },
     },
   });
 
-  // Preserve evidence left by earlier local-briefing builds before those
-  // chats or runs can be removed. The marker also survives config changes.
-  if (localSetting || (kvGet(localHistoryKey) !== "1" && db.prepare(`SELECT
-    EXISTS (SELECT 1 FROM bridge_kv WHERE key GLOB 'automation.local.owner:*')
-    OR EXISTS (SELECT 1 FROM sessions WHERE origin = 'schedule' AND (schedule_local_model IS NOT NULL OR engine = 'local'))
-    OR EXISTS (SELECT 1 FROM automation_runs WHERE engine = 'local' OR local_model IS NOT NULL) AS seen`).get().seen === 1)) {
-    kvSet(localHistoryKey, "1");
-  }
-
-  function builtinConfig() {
-    // The app configuration always uses Claude, including its connectors.
-    if (kvGet(localHistoryKey) === "1") return null;
-    return connections.builtinConfig(ownerEmail());
-  }
+  if (process.env.CONDUIT_LOCAL_BRIEFING !== undefined) gate.noteLocal();
+  gate.hasLocalHistory();
 
   // While a run is under way after the app switched its briefing off, this is
   // still the config that run started with (automations.mjs _config).
   function config() { return automations._config(); }
 
-  /** Save the local choice in each chat before replacing a remembered config. */
-  function noteEngines() {
-    const st = automations.status();
-    if (!st.enabled || st.source !== "file") return;
-    const { owner, automations: entries } = config();
-    if (entries.some((a) => a.engine === "local")) kvSet(localHistoryKey, "1");
-    for (const a of entries) {
-      const key = localKey(owner, a.id);
-      const previous = kvGet(key);
-      const model = a.engine === "local" ? a.localModel : "";
-      if (previous || model) {
-        pinScheduleChats(owner, a.id, previous || model);
-        kvSet(key, model);
-      }
-    }
-  }
-  /** Engine for a question in a chat of this automation (schedule-engine.mjs). */
-  function followUp(sid, automationId) {
-    const owner = sessionOwner(sid);
-    if (!owner) return { engine: null, reason: "config" };
-    const st = automations.status();
-    const cfg = st.source === "file" ? config() : null;
-    const choice = followUpEngine({
-      pinned: scheduleLocalModel(sid),
-      localUsed: lastLocalModel(sid),
-      automation: cfg?.owner.toLowerCase() === owner.toLowerCase() ? cfg.automations.find((a) => a.id === automationId) || null : null,
-      remembered: kvGet(localKey(owner, automationId)) || null,
-      rejected: !st.enabled && st.reason !== "not_configured",
-    });
-    if (choice.engine === "local") {
-      pinScheduleChat(sid, choice.model);
-      return { engine: null, reason: "local_follow_up" };
-    }
-    // An old chat can have been created just before a crash, without a model
-    // recorded anywhere. Allow Claude only with evidence of a Claude turn.
-    if (choice.engine === "claude" && !hasClaudeScheduleTurn(sid)) return { engine: null, reason: "claude_origin" };
-    return choice;
-  }
-
   /** One scheduled run: its own chat (origin schedule), the model without tools. */
-  async function summarize({ run, automation, prompt, cwd, register, deadlineMs, canContinue }) {
+  async function summarize({ run, cloudRun, automation, prompt, cwd, register, deadlineMs }) {
     // Never a fallback from local to Claude: the owner chose "local" so that
     // this text stays on the machine.
     const local = automation.engine === "local";
     const engine = local ? "local" : "claude";
     const model = local ? automation.localModel : claudeModel || null;
+    const cfg = config();
     const sid = randomUUID();
     const userId = randomUUID();
     const assistantId = randomUUID();
     const date = run.slotDate || localDate(Date.now(), run.tz);
-    createScheduleSession(sid, run.owner, `${automation.title} · ${date}`, automation.id, engine, model);
+    createScheduleSession(sid, cfg.owner, `${automation.title} · ${date}`, automation.id, engine);
     insertUserMessage(sid, userId, `${automation.title} (${run.kind === "manual" ? "started by hand" : "scheduled"}, ${date})`);
     insertAssistantPlaceholder(sid, assistantId, userId, model, "running", engine);
     setTurnOrigin(sid, assistantId, "schedule", "scheduled");
@@ -172,15 +123,17 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     let r;
     try {
       const common = { input: prompt, register, ...(deadlineMs ? { deadlineMs } : {}) };
-      r = local ? await runLocal({ ...common, model }) : await runIsolatedClaude({ ...common, bin: claudeBin, cwd, model: claudeModel });
+      if (local) r = await runLocal({ ...common, model });
+      else if (gate.mayCloud({ kind: "summary", automationId: automation.id, run: cloudRun, sid })) {
+        r = await runIsolatedClaude({ ...common, bin: claudeBin, cwd, model: claudeModel });
+      } else r = { ok: false, errorClass: "engine_unconfirmed" };
     } finally { summarizing--; }
     // The to-do block goes to the list, not into the chat (3.8.0).
-    const stillOwned = canContinue();
-    const split = splitTodos(stillOwned ? r.text || "" : "");
+    const split = splitTodos(r.text || "");
     const text = split.text;
     if (r.ok && text) appendAssistant(assistantId, text + (r.truncated ? "\n\n[answer cut at the length limit]" : ""), sid);
-    const ok = stillOwned && r.ok;
-    const errorClass = !stillOwned ? "owner_changed" : local && !ok && r.problems?.includes("answer_too_long") ? "answer_too_long" : r.errorClass;
+    const ok = r.ok;
+    const errorClass = local && !ok && r.problems?.includes("answer_too_long") ? "answer_too_long" : r.errorClass;
     setMessageStatus(sid, assistantId, ok ? "ok" : "error", ok ? null : (FAILURE_SUMMARY[errorClass] || FAILURE_SUMMARY.summarize_failed));
     setTurnEnd(sid, assistantId, ok ? null : "agent_error", 0);
     if (r.errorClass === "profile_mismatch") log("error", "scheduled_profile_mismatch", { automation: automation.id, problems: r.problems });
@@ -209,11 +162,10 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     }
   }
 
-  async function pushToOwner({ run, payload, signal }) {
+  async function pushToOwner({ payload, signal }) {
     const cfg = config();
     if (!cfg?.push || !vapid.keys) return "off";
-    if (run && run.owner !== cfg.owner.toLowerCase()) return "off";
-    const subs = pushSubscriptionsForOwner(run?.owner || cfg.owner);
+    const subs = pushSubscriptionsForOwner(cfg.owner);
     if (!subs.length) return "off";
     const results = await Promise.all(subs.map((s) => pushOne(s, payload, signal)));
     return results.includes("sent") ? "sent" : "failed";
@@ -277,7 +229,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
 
   function isOwner(auth) {
     const cfg = config();
-    return !!cfg && auth.email.toLowerCase() === cfg.owner.toLowerCase();
+    return !!cfg && auth.email.toLowerCase() === cfg.owner;
   }
 
   /** 7 local days, oldest first. Counted from stored facts only. */
@@ -383,13 +335,11 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     week,
     start() {
       automations.start();
-      noteEngines();
       ensureVapid();
     },
     /** After the app changed the briefing or the connections. */
     reload() {
       automations.reload();
-      noteEngines();
       ensureVapid();
       return automations.status();
     },
@@ -398,7 +348,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     scoutChannel,
     owner: () => config()?.owner || null,
     isOwner,
-    followUp,
+    mayCloud: gate.mayCloud,
     tz: () => config()?.tz || null,
     summarizingCount: () => summarizing,
     /** Emergency stop: every automation stage and every test push. */

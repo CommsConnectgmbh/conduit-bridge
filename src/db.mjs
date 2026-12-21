@@ -145,7 +145,6 @@ for (const ddl of [
   // route writes it. NULL on rows from before 3.6 means live.
   "ALTER TABLE sessions ADD COLUMN origin TEXT",
   "ALTER TABLE sessions ADD COLUMN automation_id TEXT",
-  "ALTER TABLE sessions ADD COLUMN schedule_local_model TEXT",
   // Per task, written when it is accepted / ends, so the week view and the
   // proof "no scheduled run had rights" come from stored facts:
   //   origin   live | schedule
@@ -216,21 +215,8 @@ const Q = {
     FROM sessions WHERE user_email = ? AND origin = 'schedule' ORDER BY updated_at DESC LIMIT 30
   `),
   insertScheduleSession: db.prepare(`
-    INSERT INTO sessions (id, user_email, title, created_at, updated_at, engine, origin, automation_id, schedule_local_model)
-    VALUES (?, ?, ?, ?, ?, ?, 'schedule', ?, ?)
-  `),
-  scheduleLocalModel: db.prepare(`SELECT schedule_local_model FROM sessions WHERE id = ? AND origin = 'schedule'`),
-  unpinnedScheduleOwners: db.prepare(`SELECT DISTINCT user_email FROM sessions
-    WHERE origin = 'schedule' AND automation_id = ? AND schedule_local_model IS NULL`),
-  pinScheduleChats: db.prepare(`
-    UPDATE sessions SET schedule_local_model = COALESCE((
-      SELECT NULLIF(model, '') FROM messages WHERE session_id = sessions.id AND role = 'assistant' AND engine = 'local'
-      ORDER BY ts DESC, rowid DESC LIMIT 1
-    ), ?)
-    WHERE origin = 'schedule' AND user_email = ? AND automation_id = ? AND schedule_local_model IS NULL
-  `),
-  pinScheduleChat: db.prepare(`
-    UPDATE sessions SET schedule_local_model = ? WHERE id = ? AND origin = 'schedule' AND schedule_local_model IS NULL
+    INSERT INTO sessions (id, user_email, title, created_at, updated_at, engine, origin, automation_id)
+    VALUES (?, ?, ?, ?, ?, ?, 'schedule', ?)
   `),
   claudeScheduleAnswers: db.prepare(`
     SELECT content FROM messages WHERE session_id = ? AND role = 'assistant'
@@ -508,29 +494,14 @@ export function listSessions(email) {
 // ── Conduit 2.0 phase 4: automation chats, task facts, push ────────────────
 
 /** A new chat for one scheduled run. origin is fixed here and never changes. */
-export function createScheduleSession(sid, email, title, automationId, engine = "claude", localModel = null) {
+export function createScheduleSession(sid, email, title, automationId, engine = "claude") {
   const now = Date.now();
-  Q.insertScheduleSession.run(sid, email, title, now, now, engine, automationId, engine === "local" ? localModel || "" : null);
-}
-
-export function scheduleLocalModel(sid) {
-  return Q.scheduleLocalModel.get(sid)?.schedule_local_model ?? null;
-}
-
-export function pinScheduleChats(owner, automationId, model) {
-  const normalized = owner.toLowerCase();
-  for (const { user_email: email } of Q.unpinnedScheduleOwners.all(automationId)) {
-    if (email.toLowerCase() === normalized) Q.pinScheduleChats.run(model, email, automationId);
-  }
-}
-
-export function pinScheduleChat(sid, model) {
-  Q.pinScheduleChat.run(model, sid);
+  Q.insertScheduleSession.run(sid, email, title, now, now, engine, automationId);
 }
 
 export function hasClaudeScheduleTurn(sid) {
   for (const { content } of Q.claudeScheduleAnswers.iterate(sid)) {
-    if (content.trim()) return true;
+    if (content?.trim()) return true;
   }
   return false;
 }
@@ -676,7 +647,7 @@ export function deleteSession(sid, email, principal, discardedKey, scoutOnly = f
 }
 
 /** Model of the chat's latest answer by the local engine ("" if unnamed), or
- *  null when no answer in it was local (schedule-engine.mjs). */
+ *  null when no answer in it was local. */
 export function lastLocalModel(sid) {
   const r = Q.lastLocalModel.get(sid);
   return r ? r.model || "" : null;

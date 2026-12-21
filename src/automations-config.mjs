@@ -80,7 +80,7 @@ function checkPrivateFile(path) {
   if (!st.isFile()) throw new ConfigError("invalid_config", "automations file is not a regular file");
   const me = uid();
   if (me !== null && st.uid !== me) throw new ConfigError("invalid_config", "automations file is not owned by the bridge user");
-  if (st.mode & 0o077) throw new ConfigError("invalid_config", "automations file must be mode 0600 (readable by its owner only)");
+  if (!(st.mode & 0o400) || (st.mode & 0o077)) throw new ConfigError("invalid_config", "automations file must be mode 0600 (readable by its owner only)");
   const dir = statSync(dirname(path));
   if (me !== null && dir.uid !== me) throw new ConfigError("invalid_config", "folder of the automations file is not owned by the bridge user");
   if (dir.mode & 0o022) throw new ConfigError("invalid_config", "folder of the automations file must not be writable by group or others");

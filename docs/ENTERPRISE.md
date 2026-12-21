@@ -163,8 +163,9 @@ Rules for the file:
 - The bridge sends text directly to `http://127.0.0.1:11434` and ignores `OLLAMA_HOST` and proxy settings. The process listening on that port is part of the trust boundary. Make sure a trusted Ollama service owns the port.
 - Set `{"disable_ollama_cloud": true}` in `~/.ollama/server.json` for the user running Ollama and restart the Ollama service. On each attempt, the bridge confirms that the model is stored locally and that `GET /api/status` returns `cloud.disabled: true`. Both checks and the generation request use a single TCP connection. If either check fails or the connection changes, the bridge sends no prompt and reports `local_unavailable`. See the [Ollama Local FAQ](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features).
 - Each run records its engine and local model. Retries of a local run keep that model even if the configuration changes. The model must report its context length in `/api/show` and support the requested window. The bridge reserves space for the prompt format and answer and rejects input outside that budget. An answer that reaches the output limit fails the run.
-- The claude.ai connectors (Gmail, Outlook mail, Outlook calendar under "Connections") are read by a Claude process. A local briefing does not read them and lists them as unavailable. Fetch such sources in your `collect` command, or switch the connection off. The "Check" button of such a connection still reads it through Claude.
-- A chat created by a local run keeps its local model, even if the run never wrote an answer. Setting an automation to `local` also binds existing chats of that automation for the same owner. These chats stay local after configuration changes, removal or a change of account.
+- The claude.ai connectors (Gmail, Outlook mail, Outlook calendar under "Connections") are read by a Claude process. A local briefing does not read them and lists them as unavailable. Fetch such sources in your `collect` command, or switch the connection off. The connection’s “Check” button is also blocked while the file contains a local automation.
+- Restart or reload the bridge to apply `engine=local` to scheduling and delivery. The bridge checks the file afresh before any Claude start. Enable Web Push for local briefings to receive failure notices.
+- Chats created by a local run refuse follow-up questions.
 - A bridge that does not know these two fields refuses the whole file, so update the bridge first.
 
 Your `deliver` command can send a completed briefing off this machine. If a local run fails, the bridge does not call the external `deliver` command. To-dos and quotes from a local briefing can leave the device when you copy or share them. If Web Push is enabled, an encrypted notification leaves the device through the push service. Use plain text without link previews. The briefing contains other people's text, and a preview would fetch a link from it.
@@ -223,11 +224,11 @@ Updates never start while a turn is running.
 
 ### Upgrade to 3.12.0 and recovery
 
-On upgrade from 3.10.4, waiting or interrupted runs that need to collect again and have no stored engine fail visibly. Use **Create now** to start a fresh run with the current configuration. A delivery that already began is recovered with its pending channels marked `unknown`.
+On upgrade from 3.10.5, open runs without a stored engine end as `engine_unconfirmed`. Use **Create now** to start a fresh run with the current configuration. Pending channels of an interrupted delivery are marked `unknown` if sending had already started.
 
-Follow-ups require a briefing chat with a saved Claude answer and no local binding. If an existing `automations.json` cannot be validated, the bridge refuses follow-ups.
+Follow-ups require a briefing chat with a saved Claude answer and no local answer or local session engine. If an existing `automations.json` cannot be validated, the bridge refuses follow-ups.
 
-To stop distribution, revert the release package and its signature together in the app repository. Installed bridges do not downgrade. Ship the correction as a signed higher version and keep the added database columns and local bindings. Only the exact value `0` for `CONDUIT_LOCAL_BRIEFING` disables local briefing after restarting the bridge service. Local and unconfirmed runs stay blocked while the setting is off. An explicit setting permanently blocks the built-in Claude briefing on this bridge. Keep the database and bindings in place.
+To stop distribution, revert the release package and its signature together in the app repository. Installed bridges do not downgrade. Ship the correction as a signed higher version and keep the added database columns and local history marker. Only the exact value `0` for `CONDUIT_LOCAL_BRIEFING` disables local briefing after restarting the bridge service. Local and unconfirmed runs stay blocked while the setting is off. An explicit setting permanently blocks the built-in Claude briefing on this bridge. Keep the database in place.
 
 ## Retention and logs
 

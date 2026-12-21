@@ -219,7 +219,7 @@ function pipeline({ collectJson, text }) {
   const todos = createTodos({ db });
   const time = { t: zonedTime("2026-11-26", 7, 0, "Europe/Berlin") };
   const auto = createAutomations({ db, configPath, workDir: join(dir, "work"), emergency: { active: false }, now: () => time.t,
-    deps: { knownOwners: () => [A], capacity: () => true, todos, push: async () => "off",
+    deps: { knownOwners: () => [A], capacity: () => true, mayCloud: () => true, todos, push: async () => "off",
       summarize: async () => { const s = splitTodos(text); return { ok: true, sessionId: "s", messageId: "m", text: s.text, todos: s.found ? s.todos : null, usage: null, durationMs: 1 }; } } });
   auto.reload();
   auto.sweep();

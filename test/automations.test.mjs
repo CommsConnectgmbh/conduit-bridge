@@ -35,7 +35,7 @@ const SOURCES_ALL_FAIL = JSON.stringify({ version: 1, sources: [
   { id: "mail", title: "Unread mail", status: "error", count: null, fetchedAt: "2026-11-24T06:00:01+01:00", text: "" },
 ] });
 
-function setup({ deliverBody = null, pushImpl: pushFn = null, knownOwners = () => [OWNER], collectBody = `cat <<'EOF'\n${SOURCES_OK}\nEOF`, deliver = true, push = true, extra = {}, summarize, emergency = { active: false }, capacity = () => true, extraSources, builtinConfig, clock } = {}) {
+function setup({ deliverBody = null, pushImpl: pushFn = null, collectBody = `cat <<'EOF'\n${SOURCES_OK}\nEOF`, deliver = true, push = true, extra = {}, summarize, emergency = { active: false }, capacity = () => true, extraSources, builtinConfig, clock } = {}) {
   const dir = sandbox();
   const out = join(dir, "delivered.jsonl");
   const collect = script(dir, "collect", collectBody);
@@ -54,7 +54,9 @@ function setup({ deliverBody = null, pushImpl: pushFn = null, knownOwners = () =
   const make = () => createAutomations({
     db, configPath, workDir: join(dir, "work"), emergency, now: () => time.t,
     deps: {
-      knownOwners,
+      knownOwners: () => [OWNER],
+      mayCloud: ({ automationId }) => loadAutomationsConfig(configPath, { knownOwners: [OWNER] }).config
+        ?.automations.some((a) => a.id === automationId && a.engine === "claude"),
       capacity, extraSources, builtinConfig, connectionsOwner: () => OWNER,
       summarize: summarize || (async (x) => { calls.summarize.push(x); return { ok: true, sessionId: "s1", messageId: "m1", text: "Short summary.\n---\nDetails here.", usage: { in: 100, out: 20 }, durationMs: 1234 }; }),
       push: pushFn || (async (x) => { calls.push.push(x); return "sent"; }),
@@ -226,18 +228,18 @@ ptest("no free turn slot: deferred, attempt not used", async () => {
 
 ptest("restart recovery: delivering becomes done with unknown delivery; collecting is retried", () => {
   const s = setup();
-  const ins = s.db.prepare(`INSERT INTO automation_runs (owner, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at) VALUES ('${OWNER}', ?, 'briefing', ?, ?, ?, ?, ?, 1, ?, ?)`);
+  const ins = s.db.prepare(`INSERT INTO automation_runs (engine, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at) VALUES ('claude', ?, 'briefing', ?, ?, ?, ?, ?, 1, ?, ?)`);
   ins.run("r_a", "manual", null, null, TZ, "delivering", JSON.stringify({ telegram: "sent", push: "pending" }), 1);
   s.db.prepare("UPDATE automation_runs SET delivery_started = 1 WHERE id = 'r_a'").run();
   ins.run("r_b", "manual", null, null, TZ, "collecting", JSON.stringify({ telegram: "pending", push: "pending" }), 2);
-  s.db.prepare("INSERT INTO automation_owner_locks VALUES (?, 'briefing', 'r_b', 1)").run(OWNER);
+  s.db.prepare("INSERT INTO automation_locks VALUES ('briefing', 'r_b', 1)").run();
   s.auto.sweep();
   const a = s.auto._get("r_a"), b = s.auto._get("r_b");
   assert.equal(a.state, "done");
   assert.deepEqual(a.delivery, { telegram: "sent", push: "unknown" }, "never resent blindly");
   assert.equal(b.state, "claimed");
   assert.equal(b.errorClass, "bridge_restart");
-  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM automation_owner_locks").get().n, 0, "stale locks cleared");
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM automation_locks").get().n, 0, "stale locks cleared");
 });
 
 ptest("window passed while the bridge was off: skipped, nothing runs", async () => {
@@ -348,7 +350,7 @@ ptest("review fix: capacity is checked again right before the model starts", asy
 ptest("review fix: recovery never allows a fourth attempt, and the failure notice still goes out", async () => {
   const s = setup();
   s.time.t += 8 * 3600000; // no scheduled slot in the way
-  s.db.prepare(`INSERT INTO automation_runs (owner, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at) VALUES ('${OWNER}', 'r_x', 'briefing', 'manual', NULL, NULL, ?, 'summarizing', ?, ?, ?)`).run(TZ, MAX_ATTEMPTS, JSON.stringify({ telegram: "pending", push: "pending" }), s.time.t - 60_000);
+  s.db.prepare(`INSERT INTO automation_runs (engine, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at) VALUES ('claude', 'r_x', 'briefing', 'manual', NULL, NULL, ?, 'summarizing', ?, ?, ?)`).run(TZ, MAX_ATTEMPTS, JSON.stringify({ telegram: "pending", push: "pending" }), s.time.t - 60_000);
   s.auto.sweep();
   assert.equal(s.auto._get("r_x").state, "failed");
   await s.auto.tick();
@@ -372,7 +374,7 @@ ptest("review fix: a briefing finished after its window is kept but not delivere
 
 ptest("review fix: days the bridge was off are all marked skipped (up to a week)", async () => {
   const s = setup();
-  s.db.prepare("UPDATE automation_owner_meta SET first_seen = ?").run(s.time.t - 5 * 86400000);
+  s.db.prepare("UPDATE automation_meta SET first_seen = ?").run(s.time.t - 5 * 86400000);
   s.time.t += 7 * 3600000;
   await s.auto.tick();
   const n = s.db.prepare("SELECT COUNT(*) AS n FROM automation_runs WHERE state = 'skipped'").get().n;
@@ -437,7 +439,7 @@ ptest("review 3: a background child left by collect is ended with the command", 
 
 ptest("review 3: a failure notice cut off by a crash ends as unknown, not pending", () => {
   const s = setup();
-  s.db.prepare(`INSERT INTO automation_runs (owner, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, delivery_started, notice_sent) VALUES ('${OWNER}', 'r_f', 'briefing', 'manual', NULL, NULL, ?, 'failed', 3, ?, 1, 1, 1)`).run(TZ, JSON.stringify({ telegram: "pending", push: "pending" }));
+  s.db.prepare(`INSERT INTO automation_runs (engine, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, delivery_started, notice_sent) VALUES ('claude', 'r_f', 'briefing', 'manual', NULL, NULL, ?, 'failed', 3, ?, 1, 1, 1)`).run(TZ, JSON.stringify({ telegram: "pending", push: "pending" }));
   s.auto.sweep();
   assert.deepEqual(s.auto._get("r_f").delivery, { telegram: "unknown", push: "unknown" });
 });
@@ -446,13 +448,13 @@ ptest("review 5: an owed notice survives a busy lock, a restart and an emergency
   const em = { active: false };
   const s = setup({ emergency: em });
   s.time.t += 8 * 3600000;
-  s.db.prepare(`INSERT INTO automation_runs (owner, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at) VALUES ('${OWNER}', 'r_o', 'briefing', 'manual', NULL, NULL, ?, 'summarizing', ?, ?, ?)`).run(TZ, MAX_ATTEMPTS, JSON.stringify({ telegram: "pending", push: "pending" }), s.time.t - 60_000);
+  s.db.prepare(`INSERT INTO automation_runs (engine, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at) VALUES ('claude', 'r_o', 'briefing', 'manual', NULL, NULL, ?, 'summarizing', ?, ?, ?)`).run(TZ, MAX_ATTEMPTS, JSON.stringify({ telegram: "pending", push: "pending" }), s.time.t - 60_000);
   s.auto.sweep();
   // Lock busy on the next tick: kept.
-  s.db.prepare("INSERT INTO automation_owner_locks VALUES (?, 'briefing', 'r_other', 1)").run(OWNER);
+  s.db.prepare("INSERT INTO automation_locks VALUES ('briefing', 'r_other', 1)").run();
   await s.auto.tick();
   assert.equal(s.delivered().length, 0);
-  s.db.prepare("DELETE FROM automation_owner_locks").run();
+  s.db.prepare("DELETE FROM automation_locks").run();
   // Emergency stop, then a restart (fresh instance, new sweep): still owed.
   em.active = true;
   await s.auto.tick();
@@ -498,7 +500,7 @@ ptest("review 6: a late warning does not swallow the final failure notice", asyn
 ptest("review 6: taking a notice and starting its delivery is one write", async () => {
   const s = setup({ deliverBody: "sleep 30" });
   s.time.t += 8 * 3600000;
-  s.db.prepare(`INSERT INTO automation_runs (owner, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, notice_due) VALUES ('${OWNER}', 'r_n', 'briefing', 'manual', NULL, NULL, ?, 'failed', 3, ?, ?, 1)`).run(TZ, JSON.stringify({ telegram: "off", push: "off" }), s.time.t - 60_000);
+  s.db.prepare(`INSERT INTO automation_runs (engine, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, notice_due) VALUES ('claude', 'r_n', 'briefing', 'manual', NULL, NULL, ?, 'failed', 3, ?, ?, 1)`).run(TZ, JSON.stringify({ telegram: "off", push: "off" }), s.time.t - 60_000);
   const p = s.auto.tick();
   for (let i = 0; i < 100 && s.auto.activeCount() === 0; i++) await new Promise((x) => setTimeout(x, 10));
   // "Crash" here: a fresh instance sweeps the stored state.
@@ -523,7 +525,7 @@ ptest("review 7: a crash right after the final failure still owes the notice", a
 ptest("review 7: a delivery cut off before it began is sent after the restart", async () => {
   const s = setup();
   s.time.t += 8 * 3600000;
-  s.db.prepare(`INSERT INTO automation_runs (owner, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, summary, header) VALUES ('${OWNER}', 'r_d', 'briefing', 'manual', NULL, NULL, ?, 'delivering', 1, ?, ?, 'Written summary.', ?)`)
+  s.db.prepare(`INSERT INTO automation_runs (engine, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, summary, header) VALUES ('claude', 'r_d', 'briefing', 'manual', NULL, NULL, ?, 'delivering', 1, ?, ?, 'Written summary.', ?)`)
     .run(TZ, JSON.stringify({ telegram: "pending", push: "pending" }), s.time.t - 60_000, JSON.stringify({ sources: [] }));
   s.auto.sweep();
   assert.equal(s.auto._get("r_d").state, "delivering", "not marked done before anything was sent");
@@ -539,7 +541,7 @@ ptest("review 8: a late warning's flag does not hide an unbegun briefing deliver
   s.time.t += 8 * 3600000;
   // As left by a crash: late warning sent earlier (delivery_started 1), then
   // the run reached delivering. The fixed path resets the flag with the state.
-  s.db.prepare(`INSERT INTO automation_runs (owner, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, summary, header, late_sent, delivery_started) VALUES ('${OWNER}', 'r_l', 'briefing', 'manual', NULL, NULL, ?, 'delivering', 1, ?, ?, 'S.', ?, 1, 0)`)
+  s.db.prepare(`INSERT INTO automation_runs (engine, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, summary, header, late_sent, delivery_started) VALUES ('claude', 'r_l', 'briefing', 'manual', NULL, NULL, ?, 'delivering', 1, ?, ?, 'S.', ?, 1, 0)`)
     .run(TZ, JSON.stringify({ telegram: "pending", push: "pending" }), s.time.t - 60_000, JSON.stringify({ sources: [] }));
   s.auto.sweep();
   await s.auto.tick();
@@ -551,7 +553,7 @@ ptest("review 8: a late warning's flag does not hide an unbegun briefing deliver
 ptest("review 8: a delivery resumed after its window is kept, not sent", async () => {
   const s = setup();
   s.time.t += 8 * 3600000;
-  s.db.prepare(`INSERT INTO automation_runs (owner, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, summary, header) VALUES ('${OWNER}', 'r_w', 'briefing', 'manual', NULL, NULL, ?, 'delivering', 1, ?, ?, 'Old.', ?)`)
+  s.db.prepare(`INSERT INTO automation_runs (engine, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, summary, header) VALUES ('claude', 'r_w', 'briefing', 'manual', NULL, NULL, ?, 'delivering', 1, ?, ?, 'Old.', ?)`)
     .run(TZ, JSON.stringify({ telegram: "pending", push: "pending" }), s.time.t - 7 * 3600000, JSON.stringify({ sources: [] }));
   s.auto.sweep();
   await s.auto.tick();
@@ -566,7 +568,7 @@ ptest("review 9: a resumed delivery with deliverFull loads the stored full text"
   void dir;
   const s = setup({ extra: { deliverFull: true } });
   s.time.t += 8 * 3600000;
-  s.db.prepare(`INSERT INTO automation_runs (owner, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, summary, header, session_id, msg_id) VALUES ('${OWNER}', 'r_ft', 'briefing', 'manual', NULL, NULL, ?, 'delivering', 1, ?, ?, 'S.', ?, 'sess', 'msg')`)
+  s.db.prepare(`INSERT INTO automation_runs (engine, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, summary, header, session_id, msg_id) VALUES ('claude', 'r_ft', 'briefing', 'manual', NULL, NULL, ?, 'delivering', 1, ?, ?, 'S.', ?, 'sess', 'msg')`)
     .run(TZ, JSON.stringify({ telegram: "pending", push: "pending" }), s.time.t - 60_000, JSON.stringify({ sources: [] }));
   const a = s.make();
   // fullText dependency: what phase4 loads from the chat.
@@ -582,7 +584,7 @@ ptest("review 9: a resumed delivery with deliverFull loads the stored full text"
 ptest("review 10: a written briefing past its window stays done during an emergency stop", async () => {
   const s = setup();
   s.time.t += 8 * 3600000;
-  s.db.prepare(`INSERT INTO automation_runs (owner, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, summary, header) VALUES ('${OWNER}', 'r_e', 'briefing', 'manual', NULL, NULL, ?, 'delivering', 1, ?, ?, 'S.', ?)`)
+  s.db.prepare(`INSERT INTO automation_runs (engine, id, automation_id, kind, slot_date, slot_at, tz, state, attempts, delivery, created_at, summary, header) VALUES ('claude', 'r_e', 'briefing', 'manual', NULL, NULL, ?, 'delivering', 1, ?, ?, 'S.', ?)`)
     .run(TZ, JSON.stringify({ telegram: "pending", push: "pending" }), s.time.t - 7 * 3600000, JSON.stringify({ sources: [] }));
   s.auto.sweep();
   s.emergency.active = true;
@@ -656,8 +658,8 @@ ptest("retries with no stored engine or with Claude after switching to local fai
   // seeded retries so that any collector call must come from a retry.
   s.time.t += 8 * 3_600_000;
   const insert = s.db.prepare(`INSERT INTO automation_runs
-    (owner, id, automation_id, kind, tz, state, attempts, next_attempt_at, delivery, created_at, engine)
-    VALUES ('${OWNER}', ?, 'briefing', 'manual', ?, 'claimed', 1, ?, '{"telegram":"off","push":"off"}', ?, ?)`);
+    (id, automation_id, kind, tz, state, attempts, next_attempt_at, delivery, created_at, engine)
+    VALUES (?, 'briefing', 'manual', ?, 'claimed', 1, ?, '{"telegram":"off","push":"off"}', ?, ?)`);
   insert.run("legacy", TZ, s.time.t, s.time.t - RETRY_MS, null);
   insert.run("claude-retry", TZ, s.time.t, s.time.t - RETRY_MS, "claude");
   await s.auto.tick();
@@ -677,7 +679,7 @@ ptest("a local retry keeps its engine and model after restart and config reset",
   const attempts = [], collectors = [];
   const s = setup({
     extra: { engine: "local", localModel: "invented:1b" },
-    extraSources: async ({ localOnly }) => { collectors.push(localOnly); return []; },
+    extraSources: async ({ run }) => { collectors.push(run.engine === "local"); return []; },
     summarize: async ({ automation, prompt }) => {
       attempts.push([automation.engine, automation.localModel, prompt.includes("09:00 Dentist")]);
       return attempts.length === 1 ? { ok: false, errorClass: "local_unavailable" } : { ok: true, text: "Summary." };
@@ -714,68 +716,13 @@ ptest("a failed local summarization only sends the app status notification", asy
   assert.equal(s.calls.push.length, 1);
 });
 
-ptest("same ID after account change and restart keeps slots, retries, notices and delivery owner-scoped", async () => {
-  const other = "second@example.com";
-  const s = setup({ knownOwners: () => [OWNER, other] });
-  const firstConfig = readFileSync(s.configPath, "utf8");
-  await s.auto.tick();
-  const first = s.auto.status().automations[0].lastRun;
-  assert.equal(first.state, "done");
-  const seed = s.db.prepare(`INSERT INTO automation_runs
-    (owner, id, automation_id, kind, tz, state, attempts, next_attempt_at, created_at, engine, summary, notice_due)
-    VALUES (?, ?, 'briefing', 'manual', ?, ?, 1, ?, ?, 'claude', ?, ?)`);
-  seed.run(OWNER, "retry", TZ, "summarizing", s.time.t, s.time.t, null, 0);
-  seed.run(OWNER, "notice", TZ, "failed", s.time.t, s.time.t, null, 1);
-  seed.run(OWNER, "delivery", TZ, "delivering", s.time.t, s.time.t, "First account only.", 0);
-
-  const otherConfig = JSON.parse(firstConfig);
-  otherConfig.owner = other.toUpperCase();
-  const otherOutput = join(s.dir, "second-delivery.jsonl");
-  otherConfig.automations[0].deliver = [script(s.dir, "deliver-second", `cat >> "${otherOutput}"; echo >> "${otherOutput}"`)];
-  writeFileSync(s.configPath, JSON.stringify(otherConfig));
-  const restarted = s.make();
-  restarted.reload();
-  restarted.sweep();
-  const day = "2026-11-24";
-  assert.equal(restarted.status().automations[0].lastRun, null);
-  assert.deepEqual(restarted.runsBetween(day, day), []);
-  assert.deepEqual(restarted.redeliver(first.id), { ok: false, error: "not_deliverable" });
-
-  await restarted.tick();
-  await restarted.tick();
-  const [second] = restarted.runsBetween(day, day);
-  assert.equal(second.state, "done");
-  assert.notEqual(second.id, first.id);
-  assert.equal(restarted._get(second.id).owner, other);
-  assert.equal(restarted._get("retry").attempts, 1);
-  assert.equal(restarted._get("notice").noticeDue, true);
-  assert.equal(restarted._get("delivery").deliveryStarted, false);
-  assert.equal(s.delivered().length, 1);
-  assert.equal(readFileSync(otherOutput, "utf8").trim().split("\n").length, 1);
-  assert.deepEqual(s.calls.push.map(({ run }) => run.owner), [OWNER, other]);
-
-  writeFileSync(s.configPath, firstConfig);
-  restarted.reload();
-  assert.deepEqual(restarted.runsBetween(day, day).map(({ id }) => id), [first.id]);
-  assert.deepEqual(restarted.redeliver(second.id), { ok: false, error: "not_deliverable" });
-  await restarted.tick();
-  assert.equal(restarted._get("retry").state, "done");
-  assert.equal(restarted._get("notice").noticeSent, true);
-  assert.equal(restarted._get("delivery").state, "done");
-  assert.equal(s.delivered().length, 4);
-  assert.equal(restarted.redeliver(first.id).ok, true);
-  for (let i = 0; i < 100 && s.delivered().length < 5; i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(s.delivered().length, 5);
-  assert.equal(readFileSync(otherOutput, "utf8").trim().split("\n").length, 1);
-});
-
 ptest("a rejected config lets an in-flight local run finish with its pinned engine", async () => {
   const collecting = Promise.withResolvers();
   const collected = Promise.withResolvers();
   const s = setup({
     extra: { engine: "local", localModel: "invented:1b" },
-    extraSources: async ({ localOnly }) => {
-      collecting.resolve(localOnly);
+    extraSources: async ({ run }) => {
+      collecting.resolve(run.engine === "local");
       return collected.promise;
     },
   });
@@ -794,70 +741,4 @@ ptest("a rejected config lets an in-flight local run finish with its pinned engi
   assert.equal(run.state, "done", run.error_class);
   assert.equal(run.error_class, null);
   assert.deepEqual(s.calls.summarize.map(({ automation }) => [automation.engine, automation.localModel]), [["local", "invented:1b"]]);
-});
-
-ptest("an owner switch during collect discards the old result and leaves the new slot free", async () => {
-  const other = "second@example.com";
-  const s = setup({ knownOwners: () => [OWNER, other], collectBody: `
-touch started
-while [ ! -f release ]; do sleep 0.02; done
-cat <<'SOURCES'
-${SOURCES_OK}
-SOURCES
-` });
-  const inFlight = s.auto.tick();
-  const work = join(s.dir, "work");
-  for (let i = 0; i < 100 && !existsSync(join(work, "started")); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  try {
-    assert.ok(existsSync(join(work, "started")));
-    const cfg = JSON.parse(readFileSync(s.configPath, "utf8"));
-    cfg.owner = other;
-    writeFileSync(s.configPath, JSON.stringify(cfg));
-  } finally {
-    writeFileSync(join(work, "release"), "");
-    await inFlight;
-  }
-
-  const first = s.auto.status().automations[0].lastRun;
-  assert.equal(first.errorClass, "owner_changed");
-  assert.equal(first.header, null);
-  assert.equal(s.calls.summarize.length, 0);
-  assert.equal(s.delivered().length, 0);
-  s.auto.reload();
-  await s.auto.tick();
-  assert.deepEqual(s.calls.summarize.map(({ run }) => run.owner), [other]);
-});
-
-ptest("a new owner can run manually while the previous owner's model is still running", async () => {
-  const other = "second@example.com";
-  const firstModel = Promise.withResolvers();
-  const started = Promise.withResolvers();
-  const s = setup({
-    knownOwners: () => [OWNER, other],
-    summarize: async ({ run }) => {
-      if (run.owner === OWNER) {
-        started.resolve();
-        return firstModel.promise;
-      }
-      return { ok: true, text: "Second account only." };
-    },
-  });
-  const first = s.auto.runNow("briefing");
-  assert.equal(first.ok, true);
-  await started.promise;
-
-  const cfg = JSON.parse(readFileSync(s.configPath, "utf8"));
-  cfg.owner = other;
-  writeFileSync(s.configPath, JSON.stringify(cfg));
-  s.auto.reload();
-
-  const second = s.auto.runNow("briefing");
-  firstModel.resolve({ ok: true, text: "First account only." });
-  assert.equal(second.ok, true, "neither the old lock nor the old throttle blocks this owner");
-  for (let i = 0; i < 100 && s.auto._get(second.runId).state !== "done"; i++) await new Promise((resolve) => setTimeout(resolve, 10));
-
-  assert.equal(s.auto._get(first.runId).errorClass, "owner_changed");
-  assert.equal(s.auto._get(first.runId).summary, null);
-  assert.equal(s.auto._get(second.runId).state, "done");
-  assert.deepEqual(s.delivered().map(({ summary }) => summary), ["Second account only."]);
 });
