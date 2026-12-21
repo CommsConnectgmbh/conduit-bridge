@@ -2,7 +2,10 @@
 // and message all use that process. No login changes, no credentials in argv.
 import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, statSync, readFileSync, realpathSync, readlinkSync, lstatSync } from "node:fs";
+import {
+  closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync,
+  readlinkSync, realpathSync, rmSync, statSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -47,6 +50,23 @@ function exists(path) {
   }
 }
 
+// Credentials and mutable session history belong to the CLI. Snapshot only
+// the profile inputs that affect configuration and hook trust.
+function fingerprint(path) {
+  try {
+    const target = realpathSync(path);
+    const fd = openSync(target,constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const s = fstatSync(fd,{bigint:true});
+      if (!s.isFile()) throw Error("Scout profile input is not a file");
+      return JSON.stringify([target,String(s.dev),String(s.ino),String(s.ctimeNs),digest(readFileSync(fd))]);
+    } finally { closeSync(fd); }
+  } catch (e) {
+    if (e.code === "ENOENT" && !exists(path)) return null;
+    throw e;
+  }
+}
+
 // Scout never provisions trust, edits instructions or handles credentials.
 // A host with global instructions or user hooks needs a separate owner-only
 // CLI home. Its rules and safeguards are reviewed for ONE Business identity.
@@ -59,7 +79,7 @@ function hookPolicy(env) {
   if (!exists(home)) {
     const clean = () => ![...docs,"conduit-scout-hooks.json"].some(f=>exists(join(base,f)));
     if (!clean()) throw Error("Scout profile required");
-    return { home:base, pins:[], valid:clean };
+    return { home:base, pins:[], valid:() => clean() && !exists(home) };
   }
   const policyFile = join(home,"policy.json");
   const dir = lstatSync(home), info = lstatSync(policyFile);
@@ -77,7 +97,7 @@ function hookPolicy(env) {
   const valid = () => {
     if (exists(join(home,"AGENTS.md")) || !lstatSync(guards).isDirectory() ||
         realpathSync(home) !== home || readlinkSync(join(home,"auth.json")) !== join(base,"auth.json")) return false;
-    const flags = execFileSync("/usr/bin/stat",["-f","%f",...frozen],{encoding:"utf8",timeout:2000}).trim().split("\n");
+    const flags = execFileSync("/usr/bin/stat",["-f","%f",...frozen],{env:{PATH:"/usr/bin:/bin"},encoding:"utf8",timeout:2000}).trim().split("\n");
     return flags.length === frozen.length && flags.every(x=>(Number(x)&2)===2) &&
       Object.entries(files).every(([name,sha])=>{
         const file = join(home,name);
@@ -85,7 +105,6 @@ function hookPolicy(env) {
       }) && sources.every(s=>digest(readFileSync(s.path))===s.sha256);
   };
   if (!valid()) throw Error("Scout profile changed");
-  env.CODEX_HOME = home;
   return {home, owner, pins, valid, files};
 }
 
@@ -123,9 +142,9 @@ function identity(result, accountId) {
 
 // Also fail closed on replacement of the login file during setup. Never
 // open it or copy credentials. Some installs use only the system keychain.
-function loginStamp(env) {
+function loginStamp(home) {
   try {
-    const s = statSync(join(env.CODEX_HOME || join(homedir(),".codex"), "auth.json"), { bigint:true });
+    const s = statSync(join(home,"auth.json"), { bigint:true });
     return [s.dev,s.ino,s.ctimeNs,s.size].join(":");
   } catch (e) { if (e.code === "ENOENT") return "absent"; throw e; }
 }
@@ -133,13 +152,13 @@ function loginStamp(env) {
 // Resolves to a boolean only. A refusal may additionally report one coarse
 // reason through onReason, called before the promise settles. The reason
 // explains the refusal, it never changes it.
-export function businessAvailable(bin,cwd,env,bind = () => true,onReason) {
+export function businessAvailable(bin,cwd,env,bind = () => true,onReason,{signal} = {}) {
   return new Promise(resolve => {
     const probe = (ok,reason) => {
       if (!ok) try { onReason?.(reason || "timeout"); } catch {}
       resolve(ok);
     };
-    try { connect(bin,cwd,env,{ probe, bind }); } catch (e) { probe(false,e?.scoutReason); }
+    try { connect(bin,cwd,env,{ probe, bind, signal }); } catch (e) { probe(false,e?.scoutReason); }
   });
 }
 
@@ -149,23 +168,32 @@ export function guardedScoutStart(bin,cwd,env,options) {
   return connect(bin,cwd,env,options);
 }
 
-function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
-  // Only POSIX process groups support the required tree-wide stop.
+function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind,signal}) {
   if (process.platform === "win32") throw refuse("platform","Scout requires POSIX process groups");
-  const clean = { ...env };
+  if (signal?.aborted) throw refuse("timeout","Scout stopped");
   let policy;
-  try { policy = hookPolicy(clean); } catch (e) { throw refuse("setup",e?.message); }
-  // A profile that cannot be re-read counts as changed: still a refusal.
-  const recheck = policy.valid;
-  policy.valid = () => { try { return recheck(); } catch { return false; } };
-  for (const key of ["OPENAI_API_KEY","CODEX_API_KEY","OPENAI_BASE_URL","OPENAI_API_BASE","CODEX_BASE_URL","CHATGPT_BASE_URL"]) delete clean[key];
-  for (const key of Object.keys(clean)) if (key.startsWith("OTEL_")) delete clean[key];
+  try {
+    policy = hookPolicy(env);
+    const paths = ["config.toml","hooks.json","hooks_state.json","policy.json",
+      "AGENTS.md","AGENTS.override.md"].map(name => join(policy.home,name));
+    const fingerprints = paths.map(fingerprint);
+    const recheck = policy.valid;
+    policy.valid = () => {
+      try { return recheck() && paths.every((path,i) => fingerprint(path) === fingerprints[i]); }
+      catch { return false; }
+    };
+  } catch (e) { throw refuse("setup",e?.message); }
   const flags = Object.entries(overrides).flatMap(([k,v]) => ["-c", k+"="+JSON.stringify(v)]);
-  // The host's .agents/skills and project directories must be outside
-  // discovery. Keep the native CLI login/profile, never copy credentials.
+  // Keep the host profile and login session, but isolate discovery of home
+  // skills and project files. Leave the configured credential store intact.
   cwd = mkdtempSync(join(realpathSync(tmpdir()),"conduit-scout-"));
-  clean.HOME = cwd;
-  clean.CODEX_HOME = policy.home;
+  const clean = { HOME:cwd, TMPDIR:cwd, CODEX_HOME:policy.home, PATH:env.PATH || "/usr/bin:/bin" };
+  const loginEnv = process.platform === "darwin"
+    ? ["__CF_USER_TEXT_ENCODING"]
+    : ["DBUS_SESSION_BUS_ADDRESS","XDG_RUNTIME_DIR"];
+  for (const key of ["USER","LOGNAME",...loginEnv]) {
+    if (env[key]) clean[key] = env[key];
+  }
   const cleanup = () => { try { rmSync(cwd,{recursive:true,force:true}); } catch {} };
   let child;
   try {
@@ -173,6 +201,8 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
   } catch (e) { cleanup(); throw e; }
   child.once("close", cleanup);
   let done = false, buffer = "", step = 0, owner, user, stamp, threadId, turnId, usage;
+  const abort = () => finish("stop","timeout");
+  signal?.addEventListener("abort",abort,{once:true});
   // Probe-only reason. Unknown failures, timeouts and start errors stay "timeout".
   const failWith = reason => finish("blocked",reason);
   const fail = () => failWith("timeout");
@@ -181,11 +211,13 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
     if (done) return;
     done = true;
     clearTimeout(timer);
+    signal?.removeEventListener("abort",abort);
     child.stdin.end();
     if (child.pid) {
       // Only this turn's isolated process group, never another CLI session.
       try { process.kill(-child.pid,"SIGKILL"); } catch { child.kill("SIGKILL"); }
     } else child.kill("SIGKILL");
+    if (state === "stop") cleanup();
     if (probe) return probe(state === "ok",reason);
     if (state === "blocked") return hooks.onFailure("Scout could not confirm the Codex Business session and destination.", true);
     if (state === "failed") return hooks.onFailure(reason === "limit" ? "Scout: Codex usage limit reached." : "Scout could not complete the Codex turn.");
@@ -251,7 +283,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         break;
       case 5:
         if (!approvedHooks(r,policy)) return failWith("setup");
-        stamp = loginStamp(clean);
+        stamp = loginStamp(policy.home);
         account();
         break;
       case 6:
@@ -263,7 +295,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         owner = identity(user,r.accountId);
         if (!owner || (policy.owner && policy.owner !== owner)) return failWith("account");
         if (!policy.valid()) return failWith("setup");
-        if (stamp !== loginStamp(clean) || !bind(owner)) return failWith("account");
+        if (stamp !== loginStamp(policy.home) || !bind(owner)) return failWith("account");
         if (probe) return finish("ok");
         const params = {cwd,approvalPolicy:"never",sandbox,modelProvider:"openai",config:{...provider,mcp_servers:{},features:isolated,web_search:"disabled",project_doc_max_bytes:0,notify:[],otel:telemetry,analytics:{enabled:false}}};
         if (model && model !== "default") params.model = model;
@@ -297,7 +329,7 @@ function connect(bin,cwd,env,{probe,hooks,model,resumeId,prompt,sandbox,bind}) {
         workspace();
         break;
       case 14:
-        if (!policy.valid() || identity(user,r.accountId) !== owner || loginStamp(clean) !== stamp || !bind(owner)) return fail();
+        if (identity(user,r.accountId) !== owner || loginStamp(policy.home) !== stamp || !bind(owner) || !policy.valid()) return fail();
         request("turn/start",{threadId,input:[{type:"text",text:prompt,text_elements:[]}]});
         break;
       case 15:

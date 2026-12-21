@@ -23,6 +23,8 @@ import { generateKeyPair } from "../../src/e2e-noise.mjs";
 import { connect, KIND, SUBPROTOCOL } from "../../src/e2e.mjs";
 import { encodeMessage, MessageReader } from "../../src/e2e-messages.mjs";
 
+import { scoutFixture } from "../fixtures/scout-profile.mjs";
+
 const POSIX = process.platform !== "win32";
 const HOST = "spoken.tunnel.example";
 const SID_A = "abcdabcd-aaaa-4222-8333-444455556666";
@@ -341,7 +343,8 @@ createInterface({input:process.stdin}).on("line",line=>{
 });
 }
 `,{mode:0o700});
-  bridge=await startBridge({warm:false,env:{CODEX_BIN:bin,OPENAI_API_KEY:"fixture"}});
+  const profile=scoutFixture(join(dir,"codex"));
+  bridge=await startBridge({warm:false,env:{CODEX_BIN:bin,OPENAI_API_KEY:"fixture",TMPDIR:dir,...profile}});
   const sid="7a11a6ea-e35d-4814-9927-6aa72ec6abcc";
   const c=await pairedClient(sid);
   const access=async id=>(await c.call("GET","/api/scout/access?sid="+id)).body.business;

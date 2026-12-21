@@ -1,11 +1,10 @@
 // Scout refusal reasons (GET /api/scout/access) and the scout=later list mode,
 // against the real bridge with a simulated Codex app-server. The plan file
 // selects how the stand-in CLI behaves; the count file records every spawn.
-// POSIX only: the stand-in CLI is a shebang script.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, appendFileSync, chmodSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,12 +15,13 @@ import { generateKeyPair } from "../../src/e2e-noise.mjs";
 import { connect, KIND, SUBPROTOCOL } from "../../src/e2e.mjs";
 import { encodeMessage, MessageReader } from "../../src/e2e-messages.mjs";
 import { businessAvailable, guardedScoutStart } from "../../src/scout-business.mjs";
+import { scoutFixture } from "../fixtures/scout-profile.mjs";
 
 const POSIX = process.platform !== "win32";
 const HOST = "reasons.tunnel.example";
 const EMAIL = "owner@example.com";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const freePort = () => new Promise(res => { const s = net.createServer(); s.listen(0,"127.0.0.1",() => { const p = s.address().port; s.close(() => res(p)); }); });
+const freePort = () => new Promise((res,rej) => { const s = net.createServer(); s.once("error",rej); s.listen(0,"127.0.0.1",() => { const p = s.address().port; s.close(() => res(p)); }); });
 const uuid = () => crypto.randomUUID();
 
 // Stand-in for `codex app-server`. Reads its behaviour from the plan file on
@@ -39,6 +39,9 @@ const config={model_provider:"openai",openai_base_url:"https://chatgpt.com/backe
   features:{apps:false,plugins:false,memories:false,shell_tool:false,unified_exec:false,shell_snapshot:false,view_image:false,image_generation:false,multi_agent:false,multi_agent_v2:false,tool_suggest:false,remote_plugin:false}};
 createInterface({input:process.stdin}).on("line",line=>{
   const m=JSON.parse(line), state=plan(), home=process.env.CODEX_HOME;
+  const mutateProfile = () => {
+    writeFileSync(home+"/AGENTS.md","late rules");
+  };
   const reply=result=>out({id:m.id,result});
   if(state==="crash")process.exit(0);
   if(state==="silent")return;
@@ -47,7 +50,7 @@ createInterface({input:process.stdin}).on("line",line=>{
   if(m.method==="mcpServerStatus/list")reply({data:[]});
   if(m.method==="skills/list")reply({data:[{skills:[],errors:[]}]});
   if(m.method==="hooks/list"){
-    if(state==="mutateProfileEarly")writeFileSync(home+"/AGENTS.md","late rules");
+    if(state==="mutateProfileEarly")mutateProfile();
     reply({data:[{hooks:[{source:"user",sourcePath:home+"/hooks.json",command:"printf '%s' '{\\"hookSpecificOutput\\":{\\"hookEventName\\":\\"PreToolUse\\",\\"permissionDecision\\":\\"deny\\",\\"permissionDecisionReason\\":\\"SCOUT_DENY\\"}}'",matcher:"*",async:false,enabled:true,trustStatus:"trusted",handlerType:"command",eventName:"preToolUse",currentHash:"sha256:"+"f".repeat(64)}],warnings:[],errors:[]}]});
   }
   if(m.method==="account/read"){
@@ -56,7 +59,7 @@ createInterface({input:process.stdin}).on("line",line=>{
     setTimeout(()=>reply(result),state==="accountSlow"?700:0);
   }
   if(m.method==="account/rateLimits/read"){
-    if(state==="mutateProfile")writeFileSync(home+"/AGENTS.md","late rules");
+    if(state==="mutateProfile")mutateProfile();
     reply({accountId:"one"});
   }
   if(m.method==="thread/start")reply({thread:{id:"thread"},modelProvider:"openai"});
@@ -69,7 +72,7 @@ createInterface({input:process.stdin}).on("line",line=>{
 `;
 }
 
-let dir, plan, countFile, bin, bridge = null, bridgeKey, device, pairPort, port, paired = false;
+let dir, plan, countFile, bin, profile, bridge = null, bridgeKey, device, pairPort, port, paired = false;
 const spawns = () => existsSync(countFile) ? readFileSync(countFile,"utf8").split("\n").filter(Boolean).length : 0;
 const setPlan = p => writeFileSync(plan,p);
 
@@ -81,7 +84,7 @@ async function startBridge(execArgv = [],extraEnv = {}) {
       PAIR_PUBLIC_HOST:HOST, PAIR_OWNER_EMAIL:EMAIL, DB_DIR:join(dir,"db"), LOG_DIR:join(dir,"logs"),
       PASTE_DIR:join(dir,"paste"), CLAUDE_CWD:join(dir,"home"), CLAUDE_BIN:bin, CODEX_BIN:bin, OPENAI_API_KEY:"fixture",
       CONDUIT_SELFUPDATE:"0", CONDUIT_WARM:"0", BRIDGE_ALLOWED_HOSTS:`127.0.0.1,localhost,${HOST}`,
-      CONDUIT_JOURNAL_DIR:join(dir,"journal"), ...extraEnv,
+      CONDUIT_JOURNAL_DIR:join(dir,"journal"), TMPDIR:dir, ...profile, ...extraEnv,
     },
     stdio:["ignore","pipe","pipe"],
   });
@@ -104,17 +107,18 @@ async function stopBridge() {
   bridge = null;
 }
 
-async function client({ pair = null, sid = null, legacy = false } = {}) {
+async function client({ pair = null, sid = null, legacy = false, clientDevice = device } = {}) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/e2e`,[SUBPROTOCOL],{ headers:{ host:HOST } });
   ws.binaryType = "arraybuffer";
   await new Promise((res,rej) => { ws.once("open",res); ws.once("error",rej); });
   const transport = { send:b => ws.send(b), close:() => ws.close(), get bufferedAmount() { return ws.bufferedAmount; },
     onMessage:cb => ws.on("message",d => cb(new Uint8Array(d))), onClose:cb => ws.on("close",cb) };
-  const { session } = await connect({ transport, host:HOST, device, bridgeKey,
+  const { session } = await connect({ transport, host:HOST, device:clientDevice, bridgeKey,
     hello: legacy ? { v:1, client:"web" } : { v:1, label:"t", scoutLocks:1 }, ...(pair ? { pair } : {}) });
-  const call = async (method,path) => {
-    const ch = await session.open(KIND.RPC,{ method, path, headers:{} });
+  const call = async (method,path,body) => {
+    const ch = await session.open(KIND.RPC,{ method, path, headers:body ? { "content-type":"application/json" } : {} });
     const parts = []; const done = new Promise(res => { ch.on("data",x => parts.push(Uint8Array.from(x))); ch.on("end",res); });
+    if (body) await ch.write(Buffer.from(JSON.stringify(body)));
     await ch.end(); await done;
     const all = Buffer.concat(parts); const n = all.readUInt32BE(0);
     return { head:JSON.parse(all.subarray(4,4 + n)), body:JSON.parse(all.subarray(4 + n)) };
@@ -149,6 +153,7 @@ before(async () => {
   plan = join(dir,"plan"); countFile = join(dir,"spawns"); bin = join(dir,"fake-codex.mjs");
   setPlan("business");
   writeFileSync(bin,fakeSource(plan,countFile),{ mode:0o700 });
+  profile = scoutFixture(join(dir,"codex"));
   port = await freePort(); pairPort = await freePort();
 });
 after(async () => {
@@ -245,7 +250,7 @@ test("reason platform: a win32 host is refused before any CLI is spawned", { ski
 
 test("businessAvailable stays a boolean promise, reports reasons via callback, and fails closed on mid-probe changes", { skip:!POSIX, timeout:60_000 }, async () => {
   const home = mkdtempSync(join(tmpdir(),"scout-reasons-"));
-  const env = { ...process.env, CODEX_HOME:home };
+  const env = scoutFixture(home);
   const probe = async state => {
     setPlan(state);
     let reason; let calls = 0;
@@ -265,7 +270,7 @@ test("businessAvailable stays a boolean promise, reports reasons via callback, a
     assert.deepEqual(await probe("crash"),{ ok:false, reason:"timeout", calls:1 });
     // Login file replaced during the probe.
     assert.deepEqual(await probe("mutateAuth"),{ ok:false, reason:"account", calls:1 });
-    rmSync(join(home,"auth.json"),{ force:true });
+    writeFileSync(join(home,"auth.json"),"{}",{mode:0o600});
     // Profile changed during the probe, early and late.
     for (const state of ["mutateProfileEarly","mutateProfile"]) {
       assert.deepEqual(await probe(state),{ ok:false, reason:"setup", calls:1 },state);
@@ -470,11 +475,185 @@ test("hidden Scout hits never use up the search limit, in messages and in steps"
 test("a used-up allowance is named by one fixed sentence; the CLI's own error text never leaves", { skip:!POSIX, timeout:30_000 }, async () => {
   const run = state => new Promise(resolve => {
     setPlan(state);
-    const env = { PATH:process.env.PATH, HOME:join(dir,"home"), CODEX_HOME:join(dir,"limit-codex") };
-    mkdirSync(env.CODEX_HOME,{ recursive:true });
-    guardedScoutStart(bin,dir,env,{ prompt:"x", sandbox:"read-only", bind:() => true,
+    guardedScoutStart(bin,dir,profile,{ prompt:"x", sandbox:"read-only", bind:() => true,
       hooks:{ onLine() {}, onActivity() {}, onClose:() => resolve("closed"), onFailure:(message,lost) => resolve({ message, lost:!!lost }) } });
   });
   assert.deepEqual(await run("limit"),{ message:"Scout: Codex usage limit reached.", lost:false });
   assert.deepEqual(await run("otherFailure"),{ message:"Scout could not complete the Codex turn.", lost:false });
+});
+
+test("search probes independently of the query and allows older authorized Scout hits", { skip:!POSIX, timeout:90_000 }, async () => {
+  bridge = await startBridge();
+  const c = await pairedClient();
+  const visible = uuid(), hidden = uuid();
+  const get = async word => (await c.call("GET","/api/search?limit=1&q=" + word)).body;
+  try {
+    setPlan("business");
+    assert.equal((await reasonOf(c,visible)).business,true);
+    seed(visible,"titleword authorized","parityword");
+    await sleep(5);
+    setPlan("otherUser");
+    assert.equal((await reasonOf(c,hidden)).business,true);
+    seed(hidden,"titleword hiddenmatch","parityword hiddenmatch");
+    setPlan("business");
+    const result = await get("parityword");
+    assert.equal(result.hits[0]?.sessionId,visible,"older authorized message");
+    assert.equal(result.steps[0]?.sessionId,visible,"older authorized step");
+    assert.equal((await get("titleword")).sessions[0]?.id,visible,"older authorized title");
+
+    for (const word of ["hiddenmatch","notfoundanywhere"]) {
+      // Re-establish the original Business owner and a live Scout subscriber
+      // before each lookup so both requests face the same account transition.
+      setPlan("business");
+      assert.equal((await reasonOf(c,visible)).business,true);
+      const watcher = await pairedClient({ sid:visible });
+      try {
+        await watcher.send({ type:"attach" });
+        await watcher.waitFor(f => f.type === "idle","verified attach");
+        assert.ok(!watcher.frames.some(f => f.type === "scout_locked" || f.type === "error"));
+        setPlan("account");
+        const before = spawns();
+        const body = await get(word);
+        assert.equal(spawns() - before,1,word);
+        assert.deepEqual(body,{ ok:true, hits:[], sessions:[], steps:[], truncated:false });
+        await watcher.waitFor(f => f.type === "scout_locked" || f.type === "scout_invalidated","lock after " + word);
+      } finally { await watcher.close(); }
+    }
+  } finally { await c.close(); await stopBridge(); }
+});
+
+test("invisible Scout rows leave history results and limits unchanged in all three modes", { skip:!POSIX, timeout:90_000 }, async () => {
+  bridge = await startBridge();
+  const c = await pairedClient();
+  const old = await client({ legacy:true });
+  const normal = uuid(), hidden = uuid();
+  try {
+    const since = Date.now();
+    seed(normal,"budgetword plain","budgetword");
+    // Reserve without creating a row yet. In later mode this keeps the
+    // request-independent scoutPending flag the same across both reads.
+    setPlan("business");
+    assert.equal((await reasonOf(c,hidden)).business,true);
+    setPlan("account");
+    const modes = [[c,""],[c,"&scout=later"],[old,""]];
+    const paths = ["/api/search?limit=1&q=budgetword","/api/tasks?limit=2&since=" + since,"/api/audit?limit=1&since=" + since];
+    const read = async ([client,suffix]) => {
+      const result = [];
+      for (const path of paths) result.push((await client.call("GET",path + suffix)).body);
+      return result;
+    };
+    const baseline = [];
+    for (const mode of modes) baseline.push(await read(mode));
+    assert.equal(baseline[0][0].hits[0]?.sessionId,normal);
+    assert.equal(baseline[0][1].tasks[0]?.sessionId,normal);
+    assert.equal(baseline[0][1].limited,false);
+    assert.equal(baseline[0][2].events[0]?.sessionId,normal);
+    seed(hidden,"budgetword hidden","budgetword");
+    const db = new DatabaseSync(join(dir,"db","db.sqlite"));
+    try {
+      const rows = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 20001)";
+      const ts = Date.now() + 1;
+      db.prepare(rows + " INSERT INTO messages (id,session_id,role,content,ts,turn_status) SELECT 'budget-m-'||i,?,'assistant','budgetword',?+i,'ok' FROM n").run(hidden,ts);
+      db.prepare(rows + " INSERT INTO audit_log (id,session_id,assistant_id,ts,tool,summary,status) SELECT 'budget-a-'||i,?,'budget-m-'||i,?+i,'fixture','budgetword','done' FROM n").run(hidden,ts);
+    } finally { db.close(); }
+    for (const [i,mode] of modes.entries()) assert.deepEqual(await read(mode),baseline[i],"mode " + i);
+  } finally { await old.close(); await c.close(); await stopBridge(); }
+});
+
+test("only the configured owner may reserve and use Scout across paired accounts", { skip:!POSIX, timeout:60_000 }, async () => {
+  const other = await generateKeyPair();
+  const otherEmail = "other@example.com";
+  setPlan("business");
+  bridge = await startBridge([], { PAIR_OWNER_EMAIL:otherEmail });
+  try {
+    const link = await (await fetch(`http://127.0.0.1:${pairPort}/api/pair/new`,{ method:"POST" })).json();
+    const p = JSON.parse(Buffer.from(new URL(link.url).hash.slice(1),"base64url").toString());
+    bridgeKey = Uint8Array.from(Buffer.from(p.k,"base64url"));
+    const pairedOther = await client({
+      clientDevice:other,
+      pair:{ codeId:Buffer.from(p.i,"base64url"), psk:Buffer.from(p.p,"base64url") },
+    });
+    await pairedOther.close();
+  } finally { await stopBridge(); }
+
+  const configPath = join(dir,"db","automations.json");
+  writeFileSync(configPath, JSON.stringify({
+    version:1, owner:EMAIL, tz:"Etc/UTC",
+    automations:[{ id:"fixture", title:"Fixture", prompt:"Synthetic", schedule:{ time:"03:00", days:[(new Date().getUTCDay() + 3) % 7 + 1] }, windowHours:1 }],
+    alerts:{ deliver:[bin] },
+  }), { mode:0o600 });
+  bridge = await startBridge();
+  const sid = uuid(), fresh = uuid();
+  const owner = await pairedClient({ sid });
+  const denied = await client({ clientDevice:other, sid:fresh });
+  const sendPrompt = (c,id) => c.send({
+    type:"prompt", engine:"codex", scout:true, content:"Synthetic Scout prompt",
+    userMessageId:uuid(), assistantMessageId:id,
+  });
+  const sessionPath = "/api/sessions/" + sid;
+  try {
+    const before = spawns();
+    assert.equal((await reasonOf(denied,fresh)).business,false);
+    assert.equal(getKv("scout.v1:" + fresh),undefined);
+    const rejected = uuid();
+    await sendPrompt(denied,rejected);
+    await denied.waitFor(f => f.type === "error" && f.assistantMessageId === rejected,"rejected turn");
+    assert.equal(spawns(),before);
+    assert.equal((await reasonOf(owner,sid)).business,true);
+    const accepted = uuid();
+    await sendPrompt(owner,accepted);
+    await owner.waitFor(f => f.type === "error" && f.assistantMessageId === accepted,"fixture turn ends");
+    assert.ok((await owner.call("GET",sessionPath + "/messages")).body.messages.some(m => m.content === "Synthetic Scout prompt"));
+
+    for (const [method,suffix,body] of [["GET","/messages"],["PATCH","",{ title:"foreign edit" }],["DELETE",""]]) {
+      assert.equal((await denied.call(method,sessionPath + suffix,body)).head.status,403);
+    }
+    assert.equal((await owner.call("PATCH",sessionPath,{ title:"Owner edit" })).body.ok,true);
+    assert.equal((await owner.call("POST","/api/scout/notify",{ enabled:true })).body.enabled,true);
+    assert.deepEqual((await denied.call("POST","/api/scout/notify",{ enabled:false })).body,
+      { ok:true, available:false, enabled:false, channel:null });
+    assert.equal((await owner.call("GET","/api/scout/notify")).body.enabled,true);
+  } finally {
+    await denied.close(); await owner.close(); await stopBridge();
+  }
+  try {
+    bridge = await startBridge([], { PAIR_OWNER_EMAIL:"" });
+    const existing = await pairedClient();
+    const foreign = await client({ clientDevice:other });
+    try {
+      assert.equal((await reasonOf(existing,sid)).business,true,"existing Scout binding");
+      assert.ok((await existing.call("GET",sessionPath + "/messages")).body.messages.length);
+      assert.equal((await existing.call("GET","/api/search?q=Synthetic")).body.hits[0]?.sessionId,sid);
+      assert.equal((await existing.call("GET","/api/scout/notify")).body.enabled,true,"automation owner");
+      const draft = uuid();
+      const before = spawns();
+      assert.equal((await reasonOf(foreign,draft)).business,false,"foreign first binding");
+      assert.equal(spawns(),before);
+      assert.equal(getKv("scout.v1:" + draft),undefined);
+      assert.equal((await existing.call("DELETE",sessionPath)).body.deleted,1);
+    } finally { await foreign.close(); await existing.close(); }
+  } finally {
+    await stopBridge();
+    rmSync(configPath,{ force:true });
+  }
+});
+
+test("emergency stop cancels a running Scout probe and prevents new probes", { skip:!POSIX, timeout:30_000 }, async () => {
+  setPlan("silent");
+  bridge = await startBridge();
+  const c = await pairedClient();
+  try {
+    const before = spawns();
+    const pending = reasonOf(c,uuid());
+    for (let i = 0; i < 100 && spawns() === before; i++) await sleep(20);
+    assert.equal(spawns(),before + 1);
+    await c.call("POST","/api/emergency-stop");
+    const result = await Promise.race([pending,sleep(1500).then(() => null)]);
+    assert.equal(result?.business,false,"running probe must settle on stop");
+    setPlan("business");
+    assert.equal((await reasonOf(c,uuid())).business,false);
+    assert.equal(spawns(),before + 1);
+    await c.call("POST","/api/emergency-release");
+    assert.equal((await reasonOf(c,uuid())).business,true);
+  } finally { await c.close(); await stopBridge(); setPlan("business"); }
 });

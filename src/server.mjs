@@ -52,7 +52,7 @@ import { PLAYER_ID } from "./sonos.mjs";
 import { createPhase4 } from "./phase4.mjs";
 import { runIsolatedClaude } from "./isolated-claude.mjs";
 import { followUpPrompt } from "./automation-text.mjs";
-import { getAssistantTurn, sessionOrigin, setTurnOrigin, setTurnEnd, kvGet, kvSet, reserveScoutSession, liveScoutIds } from "./db.mjs";
+import { getAssistantTurn, sessionOrigin, setTurnOrigin, setTurnEnd, kvGet, kvSet, reserveScoutSession, mayReserveScout, liveScoutIds } from "./db.mjs";
 import { createClaudeLogin } from "./claude-login.mjs";
 import { createTodos } from "./todos.mjs";
 import { createScoutNotify } from "./scout-notify.mjs";
@@ -1303,9 +1303,12 @@ async function handleApi(req, res, u, auth) {
   }
   // Notices while the app is closed: the automations' owner switches them.
   if (path === "/api/scout/notify" && scoutNotify && (req.method === "GET" || req.method === "POST")) {
-    if (!auth.scoutLocks || !phase4?.isOwner(auth)) return json(res, 200, { ok: true, available: false, enabled: false, channel: null });
+    const allowed = () => auth.scoutLocks && phase4?.scoutOwner() === email.toLowerCase();
+    const unavailable = () => json(res, 200, { ok: true, available: false, enabled: false, channel: null });
+    if (!allowed()) return unavailable();
     if (req.method === "POST") {
       const b = await readJson(req) || {};
+      if (!allowed()) return unavailable();
       if (typeof b.enabled !== "boolean") return json(res, 400, { ok: false, error: "enabled must be true or false" });
       if (b.enabled && !phase4.scoutChannel()) return json(res, 409, { ok: false, error: "no_channel" });
       scoutNotify.set(email, b.enabled);
@@ -1361,18 +1364,11 @@ async function handleApi(req, res, u, auth) {
     const limit = Math.min(100, Math.max(1, Number(u.searchParams.get("limit")) || 40));
     // Hidden rows must not use up the limit, or a hidden hit would displace
     // visible ones and show through their absence.
-    const later = scoutLater(u,auth);
-    let r = searchHistory(email, q, { limit, ...(later ? { hidden: id => kvGet("scout.v1:"+id) !== null } : {}) });
-    const idsOf = x => [...x.sessions.map(y=>y.id), ...x.hits.map(y=>y.sessionId), ...x.steps.map(y=>y.sessionId)];
-    const allowed = await historyFilter(idsOf(r), auth, later);
-    // No await between this decision and the response.
-    if (idsOf(r).some(id => !allowed(id))) r = searchHistory(email, q, { limit, hidden: id => !allowed(id) });
-    r.sessions = r.sessions.filter(x=>allowed(x.id));
-    r.hits = r.hits.filter(x=>allowed(x.sessionId));
-    r.steps = r.steps.filter(x=>allowed(x.sessionId));
+    const visibility = await bulkHistoryVisibility(auth, scoutLater(u,auth));
+    const r = searchHistory(email, q, { limit, visibleScoutIds: visibility.visibleScoutIds });
     return json(res, 200, {
       ok: true,
-      ...(allowed.pending ? { scoutPending:true } : {}),
+      ...(visibility.pending ? { scoutPending:true } : {}),
       hits: r.hits,
       sessions: r.sessions,
       steps: r.steps,
@@ -1417,9 +1413,8 @@ async function handleApi(req, res, u, auth) {
     const sinceTs = Number(u.searchParams.get("since")) || 0;
     const limit = Math.min(500, Math.max(1, Number(u.searchParams.get("limit")) || 150));
     const isBlocked = journal.enabled ? (sid) => { try { return !!blockedOf(journal.lastCheckpoint(sid)); } catch { return false; } } : null;
-    const { tasks: allTasks, limited } = listTasks(email, { sinceTs, limit, isBlocked });
-    const allowed = await historyFilter(allTasks.map(t=>t.sessionId),auth,scoutLater(u,auth));
-    const tasks = allTasks.filter(t=>allowed(t.sessionId));
+    const visibility = await bulkHistoryVisibility(auth, scoutLater(u,auth));
+    const { tasks, limited } = listTasks(email, { sinceTs, limit, isBlocked, visibleScoutIds: visibility.visibleScoutIds });
     const live = new Map();
     for (const t of tasks) {
       if (live.has(t.sessionId)) continue;
@@ -1455,7 +1450,7 @@ async function handleApi(req, res, u, auth) {
       const qi = l.queued.indexOf(t.id);
       if (qi >= 0) { t.status = "queued"; t.queuePosition = qi + 1; }
     }
-    return json(res, 200, { ok: true, ...(allowed.pending ? { scoutPending:true } : {}), tasks, limited, checkpoints, journal: { enabled: journal.enabled, ok: journal.status().ok } });
+    return json(res, 200, { ok: true, ...(visibility.pending ? { scoutPending:true } : {}), tasks, limited, checkpoints, journal: { enabled: journal.enabled, ok: journal.status().ok } });
   }
 
   if (path === "/api/audit" && req.method === "GET") {
@@ -1463,12 +1458,11 @@ async function handleApi(req, res, u, auth) {
     // Clamp: `?limit=99999999` would otherwise pull the whole audit table into
     // memory and JSON on every request.
     const limit = Math.min(2000, Math.max(1, Number(u.searchParams.get("limit")) || 500));
-    const events = listAudit(email, { sinceTs, limit });
-    const allowed = await historyFilter(events.map(r=>r.session_id),auth,scoutLater(u,auth));
-    const rows = events.filter(r=>allowed(r.session_id));
+    const visibility = await bulkHistoryVisibility(auth, scoutLater(u,auth));
+    const rows = listAudit(email, { sinceTs, limit, visibleScoutIds: visibility.visibleScoutIds });
     return json(res, 200, {
       ok: true,
-      ...(allowed.pending ? { scoutPending:true } : {}),
+      ...(visibility.pending ? { scoutPending:true } : {}),
       events: rows.map((r) => ({
         id: r.id,
         sessionId: r.session_id,
@@ -2280,6 +2274,7 @@ const MAX_CONCURRENT_TURNS = intEnv("CONDUIT_MAX_CONCURRENT_TURNS", Math.max(4, 
  */
 function engageEmergencyStop(by) {
   const st = emergency.engage(by);
+  stopScoutProbe();
   let stopped = 0, dropped = 0;
   for (const rt of runtime.values()) {
     dropped += rt.promptQueue?.length || 0;
@@ -2646,30 +2641,46 @@ function reconcileScoutSockets(owner) {
 // The in-flight probe resolves to {owner,reason}. Every waiter shares that one
 // object, so a reason never outlives the probe that produced it.
 let scoutAccountProbe;
+let scoutProbeController;
 let scoutAccessGeneration = 0;
 function scoutBindingLost() {
   scoutAccessGeneration++;
   reconcileScoutSockets(null);
 }
+function stopScoutProbe() {
+  scoutProbeController?.abort();
+  scoutBindingLost();
+}
 function probeScoutDetail(engine) {
+  if (emergency.active) return Promise.resolve({ owner:null, reason:"account" });
   if (!scoutAccountProbe) {
     let identity, why;
     const generation = scoutAccessGeneration;
+    scoutProbeController = new AbortController();
     scoutAccountProbe = businessAvailable(engine.bin, sessionSpawnCwd(null), process.env, owner => {
       identity = owner;
       return true;
-    }, reason => { why = reason; }).then(ok => {
+    }, reason => { why = reason; }, { signal:scoutProbeController.signal }).then(ok => {
       if (ok && generation !== scoutAccessGeneration) return { owner:null, reason:"account" };
       return ok ? { owner:identity, reason:null } : { owner:null, reason:why || "timeout" };
     }).catch(() => ({ owner:null, reason:"timeout" })).then(r => {
       reconcileScoutSockets(r.owner);
       return r;
-    }).finally(() => { scoutAccountProbe = null; });
+    }).finally(() => { scoutAccountProbe = scoutProbeController = null; });
   }
   return scoutAccountProbe;
 }
 function probeScoutOwner(engine) { return probeScoutDetail(engine).then(r => r.owner); }
 const scoutLater = (u,auth) => auth.scoutLocks && u.searchParams.get("scout") === "later";
+// Choose Scout candidates before reading any title, message, task or step.
+// Query, since and limit have no influence on probing or revocation.
+async function bulkHistoryVisibility(auth, later) {
+  const ids = auth.scoutLocks && scoutOwnerAllows(auth.email) && !later
+    ? liveScoutIds().filter(id => ownsScoutReservation(id,auth.email) && sessionOwner(id) === auth.email)
+    : [];
+  const allowed = await historyFilter(ids,auth,later);
+  return { get visibleScoutIds() { return ids.filter(allowed); }, pending:allowed.pending };
+}
 // Reading never reserves a new id. Batch the account check across a
 // single response. Recheck the stored binding after the asynchronous probe.
 // With later, never wait for or start a probe: show only unmarked entries
@@ -2678,7 +2689,7 @@ const scoutLater = (u,auth) => auth.scoutLocks && u.searchParams.get("scout") ==
 async function historyFilter(ids,{email,scoutLocks},later = false) {
   // A pre-Scout tab on the same device cannot act on a revocation.
   // Never send it protected data, even when the account is valid.
-  if (!scoutLocks) return id => kvGet("scout.v1:"+id) === null;
+  if (!scoutLocks || !scoutOwnerAllows(email)) return id => kvGet("scout.v1:"+id) === null;
   if (later) {
     const plain = id => kvGet("scout.v1:"+id) === null;
     // Independent of the request (query, since, limit, hits), so the flag
@@ -2686,7 +2697,8 @@ async function historyFilter(ids,{email,scoutLocks},later = false) {
     plain.pending = liveScoutIds().some(id => ownsScoutReservation(id,email));
     return plain;
   }
-  const marked = new Set(ids.filter(id=>kvGet("scout.v1:"+id)==="1"));
+  const marked = new Set(ids.filter(id=>kvGet("scout.v1:"+id)==="1" && ownsScoutReservation(id,email)));
+  const generation = scoutAccessGeneration;
   const engine = resolveEngine("codex");
   const owner = marked.size && engine.id==="codex" && !enginePolicyBlock(engine) && engine.isAvailable()
     ? await probeScoutOwner(engine) : null;
@@ -2694,7 +2706,7 @@ async function historyFilter(ids,{email,scoutLocks},later = false) {
   return id => {
     const marker=kvGet("scout.v1:"+id);
     if (!marked.has(id)) return marker === null;
-    return marker==="1" && !!owner && ownsScoutReservation(id,email) &&
+    return marker==="1" && !!owner && generation === scoutAccessGeneration && ownsScoutReservation(id,email) &&
       kvGet("scout.owner.v1:"+id)===owner;
   };
 }
@@ -2710,7 +2722,11 @@ function ownsScoutReservation(sid, email) {
 function scoutAccessFor(engine,sid,email) {
   return scoutAccessDetail(engine,sid,email).then(r => r.ok);
 }
+function scoutOwnerAllows(email) {
+  return !PAIR_OWNER_EMAIL || isLoginOwner(email);
+}
 function scoutAccessDetail(engine,sid,email) {
+  if (!scoutOwnerAllows(email)) return Promise.resolve({ ok:false, reason:"chat" });
   const marker = "scout.v1:" + sid;
   const key = "scout.owner.v1:" + sid;
   function eligible() {
@@ -2720,7 +2736,8 @@ function scoutAccessDetail(engine,sid,email) {
     if (marked !== null) return marked === "1" && ownsScoutReservation(sid, email) && !!kvGet(key) && (existing === null || existing === email);
     // Never adopt an existing thread, a queued turn or a partial binding.
     const rt = runtime.get(sid);
-    return existing === null && !kvGet(key) && !rt?.inflight && !rt?.promptQueue?.length;
+    return existing === null && !kvGet(key) && !rt?.inflight && !rt?.promptQueue?.length &&
+      mayReserveScout(email,PAIR_OWNER_EMAIL);
   }
   if (!eligible()) return Promise.resolve({ ok:false, reason:"chat" });
   return probeScoutDetail(engine).then(({owner,reason}) => {
@@ -2728,7 +2745,8 @@ function scoutAccessDetail(engine,sid,email) {
     if (!owner) return { ok:false, reason };
     if (!eligible()) return { ok:false, reason:"chat" };
     if (kvGet(marker) === "1") return kvGet(key) === owner ? { ok:true } : { ok:false, reason:"account" };
-    return reserveScoutSession(sid, reservationOwner(sid, email), owner) ? { ok:true } : { ok:false, reason:"chat" };
+    return reserveScoutSession(sid, reservationOwner(sid, email), owner, { email, ownerEmail:PAIR_OWNER_EMAIL })
+      ? { ok:true } : { ok:false, reason:"chat" };
   }).catch(() => ({ ok:false, reason:"timeout" }));
 }
 
@@ -3877,6 +3895,7 @@ function closeRuntimeTurns(kind) {
 }
 
 function shutdown(sig) {
+  try { stopScoutProbe(); } catch {}
   try { closeRuntimeTurns("bridge_shutdown"); } catch {}
   try { flushOverview(); } catch {}
   try { alexaSpeaker?.close(); } catch {}
@@ -3896,6 +3915,7 @@ function shutdown(sig) {
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("exit", () => {
+  try { stopScoutProbe(); } catch {}
   try { closeRuntimeTurns("bridge_shutdown"); } catch {}
   try { warmPool?.killAll(); } catch {}
   try { killAllInflightChildren(); } catch {}
@@ -4144,7 +4164,7 @@ if (!PAIR_OWNER_EMAIL) {
 
 server.listen(PORT, HOST, () => {
   try { phase4?.start(); } catch (e) { log("error", "automations_start_failed", { err: String(e?.message || e).slice(0, 200) }); }
-  scoutNotify?.start(() => phase4?.owner());
+  scoutNotify?.start(() => phase4?.scoutOwner());
   try { claudeLogin?.start(); } catch (e) { log("error", "claude_login_start_failed", { err: String(e?.message || e).slice(0, 200) }); }
   log("info", "bridge_listening", { host: HOST, port: PORT, version: BRIDGE_VERSION, claude: CLAUDE_BIN, cwd: CWD, warm: USE_WARM, db: process.env.DB_DIR || "~/Library/conduit-bridge" });
   try { closeTurnsLeftByPreviousProcess(); } catch (e) { log("error", "turn_sweep_failed", { err: String(e?.message || e).slice(0, 120) }); }

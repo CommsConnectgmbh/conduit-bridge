@@ -42,7 +42,8 @@ test("several points make one notice without any of their text", async () => {
   assert.equal(await w.n.tick(ME), "quiet");
   w.now = at("2026-12-18T08:00");
   assert.equal(await w.n.tick(ME), "sent");
-  assert.deepEqual(w.sent, [{ title: "Conduit Scout", text: "2 Aufgaben sind fällig, ein Projekt kommt nicht weiter." }]);
+  assert.deepEqual(w.sent.map(({ email, title, text }) => ({ email, title, text })),
+    [{ email: ME, title: "Conduit Scout", text: "2 Aufgaben sind fällig, ein Projekt kommt nicht weiter." }]);
   assert.equal(await w.n.tick(ME), "idle");
   w.restart();
   assert.equal(await w.n.tick(ME), "idle", "remembered across a restart");
@@ -89,17 +90,31 @@ test("nothing from 21 to 8, held back until morning; at most four a day", async 
   assert.equal(await w.n.tick(ME), "sent", "carried over to the next day");
 });
 
-test("a failed delivery is tried again later and only then remembered; switching off meanwhile wins", async () => {
-  let answer = "failed", calls = 0, during = () => {};
-  const w = rig({ send: async () => { calls++; during(); if (answer === "throw") throw Error("x"); return answer; } });
+test("only a definite non-delivery is retried and throwing preserves the reservation", async () => {
+  let answer = "failed", calls = 0;
+  const w = rig({ send: async () => { calls++; if (answer === "throw") throw Error("x"); return answer; } });
   w.n.set(ME, true);
   w.todos = [todo("a", "2026-12-18 · X")];
   assert.equal(await w.n.tick(ME), "failed");
   assert.equal(await w.n.tick(ME), "idle");
   w.now += 15 * 60_000; answer = "throw";
-  assert.equal(await w.n.tick(ME), "failed");
-  w.now += 15 * 60_000; answer = "sent"; during = () => w.n.set(ME, false);
-  assert.equal(await w.n.tick(ME), "sent");
-  assert.equal(w.n.enabled(ME), false);
-  assert.equal(calls, 3);
+  assert.equal(await w.n.tick(ME), "unknown");
+  w.restart();
+  assert.equal(await w.n.tick(ME), "idle");
+  assert.equal(calls, 2);
+});
+
+test("disabling a notice aborts its signal even if immediately re-enabled", async () => {
+  const delivered = Promise.withResolvers();
+  let signal;
+  const w = rig({ send: async (n) => { signal = n.signal; return delivered.promise; } });
+  w.n.set(ME, true);
+  w.todos = [todo("a", "2026-12-18 · X")];
+  const pending = w.n.tick(ME);
+  w.n.set(ME, false);
+  w.n.set(ME, true);
+  delivered.resolve("failed");
+  assert.equal(signal?.aborted, true);
+  assert.equal(await pending, "unknown");
+  assert.equal(await w.n.tick(ME), "idle");
 });

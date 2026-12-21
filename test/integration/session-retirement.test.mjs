@@ -63,16 +63,16 @@ test("atomic Scout reservation survives process exit before marker", () => {
     run(`
       db.function("exit_here",()=>process.exit(79));
       db.exec("CREATE TEMP TRIGGER crash BEFORE INSERT ON bridge_kv WHEN NEW.key LIKE 'scout.v1:%' AND (SELECT count(*) FROM bridge_kv WHERE key LIKE 'scout.%')=2 BEGIN SELECT exit_here(); END");
-      reserveScoutSession(sid,"first","business");
+      reserveScoutSession(sid,"first","business",{ email:owner, ownerEmail:owner });
     `,79);
     run(`
       assert.equal(kvGet(key),null);
       assert.equal(kvGet("scout.principal.v1:"+sid),null);
       assert.equal(kvGet("scout.owner.v1:"+sid),null);
-      assert.equal(reserveScoutSession(sid,"first","business"),true);
+      assert.equal(reserveScoutSession(sid,"first","business",{ email:owner, ownerEmail:owner }),true);
     `);
     run(`
-      assert.equal(reserveScoutSession(sid,"second","other"),false);
+      assert.equal(reserveScoutSession(sid,"second","other",{ email:owner, ownerEmail:owner }),false);
       assert.equal(kvGet(key),"1");
       assert.equal(kvGet("scout.principal.v1:"+sid),"first");
       assert.equal(kvGet("scout.owner.v1:"+sid),"business");

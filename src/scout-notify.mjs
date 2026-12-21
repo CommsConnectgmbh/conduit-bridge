@@ -52,12 +52,13 @@ export function noticeText(points) {
 }
 
 /**
- * `send({title,text})` → "sent" | "off" | "failed"; `stuck(email)` →
+ * `send({email,title,text,signal})` → "sent" | "off" | "failed" | "unknown".
+ * "off" and "failed" mean definite non-delivery. `stuck(email)` →
  * [{ id, at }]; `held()` is true during the emergency stop.
  */
 export function createScoutNotify({ kvGet, kvSet, todos, stuck, send, held = () => false, tz = () => null, now = Date.now, log = () => {} }) {
   const key = (email) => "scout.notify.v1:" + String(email).toLowerCase();
-  let timer = null, busy = false, retryAt = 0;
+  let timer = null, pending = null, retryAt = 0;
   function read(email) {
     let v = null;
     try { v = JSON.parse(kvGet(key(email)) || "null"); } catch { v = null; }
@@ -67,6 +68,7 @@ export function createScoutNotify({ kvGet, kvSet, todos, stuck, send, held = () 
   const points = (email) => duePoints({ todos: todos(email), stuck: stuck(email), now: now(), tz: tz() });
 
   function set(email, enabled) {
+    if (!enabled && pending?.key === key(email)) pending.controller.abort();
     const v = read(email);
     if (enabled && !v.enabled) {
       // What is open already stands in the chat: only news from now on.
@@ -78,7 +80,7 @@ export function createScoutNotify({ kvGet, kvSet, todos, stuck, send, held = () 
   }
 
   async function tick(email) {
-    if (busy || !email || held() || now() < retryAt) return "idle";
+    if (pending || !email || held() || now() < retryAt) return "idle";
     const v = read(email);
     if (!v.enabled) return "idle";
     const { day, time } = localStamp(now(), tz());
@@ -87,19 +89,28 @@ export function createScoutNotify({ kvGet, kvSet, todos, stuck, send, held = () 
     if (count >= MAX_PER_DAY) return "limit";
     const fresh = points(email).filter((p) => !v.seen[p.token]);
     if (!fresh.length) return "idle";
-    busy = true;
+    // Reserve the points and their daily slot together before either channel
+    // can run. A restart treats an unfinished attempt as possibly delivered.
+    const at = now();
+    const seen = Object.fromEntries(Object.entries(v.seen).filter(([, old]) => at - old < KEEP_MS));
+    for (const p of fresh) seen[p.token] = at;
+    write(email, { ...v, seen, day, count: count + 1 });
+    const controller = new AbortController();
+    pending = { key: key(email), controller };
     try {
-      let r = "failed";
-      try { r = await send({ title: "Conduit Scout", text: noticeText(fresh) }); } catch { r = "failed"; }
-      if (r !== "sent") { retryAt = now() + RETRY_MS; log("warn", "scout_notice_not_sent", { result: r }); return r; }
-      // Read again: the switch may have been turned meanwhile.
-      const cur = read(email);
-      const seen = Object.fromEntries(Object.entries(cur.seen).filter(([, at]) => now() - at < KEEP_MS));
-      for (const p of fresh) seen[p.token] = now();
-      write(email, { enabled: cur.enabled, seen, day, count: count + 1 });
-      log("info", "scout_notice_sent", { points: fresh.length });
-      return "sent";
-    } finally { busy = false; }
+      let r = "unknown";
+      try { r = await send({ email, title: "Conduit Scout", text: noticeText(fresh), signal: controller.signal }); } catch {}
+      if (r === "sent") log("info", "scout_notice_sent", { points: fresh.length });
+      else if (!controller.signal.aborted && (r === "off" || r === "failed")) {
+        write(email, v);
+        retryAt = now() + RETRY_MS;
+        log("warn", "scout_notice_not_sent", { result: r });
+      } else {
+        r = "unknown";
+        log("warn", "scout_notice_outcome_unknown", {});
+      }
+      return r;
+    } finally { pending = null; }
   }
 
   return {
@@ -109,6 +120,6 @@ export function createScoutNotify({ kvGet, kvSet, todos, stuck, send, held = () 
       timer = setInterval(() => { void tick(owner()).catch((e) => log("error", "scout_notice_failed", { err: String(e?.message || e).slice(0, 120) })); }, 60_000);
       timer.unref?.();
     },
-    stop() { clearInterval(timer); timer = null; },
+    stop() { pending?.controller.abort(); clearInterval(timer); timer = null; },
   };
 }
