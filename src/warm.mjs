@@ -498,6 +498,10 @@ export function createWarmPool({
       log("info", "warm_queued_result_ignored", { sid: p.sid, origin: String(ev.origin.kind).slice(0, 40) });
       return;
     }
+    // A hook that answers a slash command itself leaves its text only here:
+    // no model turn, no message. Dropped, the turn read as empty and the
+    // caller ran the command a second time.
+    if (!t.sawText && !ev.is_error && typeof ev.result === "string" && ev.result.trim()) emitText(t, ev.result);
     settle(p, { prompt: true, ev });
   }
 

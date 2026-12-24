@@ -13,6 +13,8 @@ out({ type: "system", subtype: "init", session_id: "11111111-2222-3333-4444-5555
 let n = 0;
 createInterface({ input: process.stdin }).on("line", (line) => {
   if (!line.trim()) return;
-  for (const ev of turns[n++] ?? []) out(ev);
+  const events = turns[n++] ?? [];
+  for (const ev of events) out(ev);
+  if (events.some((ev) => ev.type === "result")) return; // the script ends the turn itself
   out({ type: "result", subtype: "success", is_error: false, usage: { input_tokens: 1, output_tokens: 1 } });
 });
