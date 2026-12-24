@@ -185,7 +185,7 @@ db.exec(`
 // Which chats were deleted, and where each chat's journal is. One row per chat
 // and folder, written before the first journal entry goes there; deleting the
 // chat sets deleted_at in the same transaction. The files are removed for as
-// long as journal_dir is set ('': the chat had no journal folder); afterwards
+// long as journal_dir is set, also while that folder is missing; afterwards
 // the row stays with the id alone, so that id is never given to a new chat.
 // No foreign key on purpose: the row outlives the chat.
 db.exec(`

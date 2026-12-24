@@ -378,6 +378,37 @@ test("removing a chat's files takes exactly its names in exactly its folder", ()
   } finally { done(); }
 });
 
+test("a chat whose id ends like a part of another chat's journal: each deletion takes only its own files", () => {
+  const LONG = `${SID}-Teil-1`;
+  for (const gone of [SID, LONG]) {
+    const { d, done } = tmp();
+    try {
+      const dir = realpathSync(d);
+      const j = createJournal({ dir, maxFileBytes: 1500 });
+      const turn = (sid, n) => assert.ok(j.turnAccepted(sid, { assistantId: `a-${n}`, state: "running" }));
+      turn(LONG, 0);
+      for (let n = 1; n < 40; n++) turn(SID, n); // long enough for parts, from the next free number on
+      turn(LONG, 40);
+      const all = readdirSync(dir).sort();
+      assert.ok(all.includes(`Conduit-Journal-${SID}-Teil-2.md`), String(all));
+      const long = [`Conduit-Journal-${LONG}.md`], short = all.filter((f) => !long.includes(f));
+      const kept = Object.fromEntries((gone === SID ? long : short).map((f) => [f, readFileSync(join(dir, f), "utf8")]));
+      const chats = [{ sid: gone, folder: dir }];
+      assert.deepEqual(j.removeFiles(chats), chats);
+      assert.deepEqual(Object.fromEntries(readdirSync(dir).sort().map((f) => [f, readFileSync(join(dir, f), "utf8")])), kept);
+      assert.deepEqual(j.status().errors, []);
+    } finally { done(); }
+  }
+  // Part 1 of the other chat itself does not go with a chat of that name.
+  const { done, ls, a } = leftovers();
+  try {
+    const before = ls("a");
+    writeFileSync(join(a, `Conduit-Journal-${SID}-Teil-1.md`), `# x\n\n- Sitzung: \`${SID}\`\n`);
+    createJournal({ dir: a }).removeFiles([{ sid: LONG, folder: a }]);
+    assert.deepEqual(ls("a"), before);
+  } finally { done(); }
+});
+
 test("each deleted chat is removed only from its own folder", () => {
   const { done, root, put, ls, a, b } = leftovers();
   try {

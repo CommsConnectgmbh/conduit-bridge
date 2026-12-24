@@ -650,15 +650,28 @@ export function createJournal({ dir, checkpointDir = null, log = () => {}, chatE
     return env;
   }
 
+  /** The chat (its safe id) a journal file belongs to. `X-Teil-1.md` is part 1
+   *  of chat X, or the journal of a chat with the id `X-Teil-1` (clients choose
+   *  the ids); then the head of the file says which. */
+  function journalOwner(file, id, whole) {
+    if (whole === id || !lstatSync(file).isFile()) return id;
+    return /^- Sitzung: `([^`]+)`$/m.exec(readFileSync(file, "utf8"))?.[1] === whole ? whole : id;
+  }
+
   /** In `dir`, remove the files whose complete name belongs to one of `ids`.
    *  Links are removed, never followed; folders stay. */
   function removeNamed(dir, patterns, ids, what) {
     let ok = true;
     for (const name of readdirSync(dir)) {
-      if (!patterns.some((re) => ids.has(re.exec(name)?.[1]))) continue;
+      const id = patterns.map((re) => re.exec(name)?.[1]).find(Boolean);
+      if (!id) continue;
+      const whole = patterns.includes(JOURNAL_FILES) ? name.slice(JOURNAL_PREFIX.length, -".md".length) : id;
+      if (!ids.has(id) && !ids.has(whole)) continue;
       const file = join(dir, name);
-      try { if (!lstatSync(file).isDirectory()) unlinkSync(file); }
-      catch (e) { if (e?.code !== "ENOENT") { ok = false; fail(what, e); } }
+      try {
+        if (!ids.has(journalOwner(file, id, whole))) continue;
+        if (!lstatSync(file).isDirectory()) unlinkSync(file);
+      } catch (e) { if (e?.code !== "ENOENT") { ok = false; fail(what, e); } }
     }
     return ok;
   }

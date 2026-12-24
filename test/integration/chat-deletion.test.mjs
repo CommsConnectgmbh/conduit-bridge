@@ -7,7 +7,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -194,7 +194,7 @@ async function world() {
 after(async () => {
   for (const w of worlds) {
     await w.stop("SIGKILL");
-    for (const d of [w.journalDir, w.cpDir]) { try { chmodSync(d, 0o700); } catch { /* gone */ } }
+    for (const d of [join(w.dir, "volumes"), w.journalDir, w.cpDir]) { try { chmodSync(d, 0o700); } catch { /* gone */ } }
     rmSync(w.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
@@ -293,6 +293,52 @@ test("deleted by hand: the noted folder is cleaned, late files go too, the id st
   assert.deepEqual([w.files(OLD), w.open()], [{}, []]);
   assert.equal((await (await w.client(OLD)).prompt("R1")).message, DELETED);
   assert.deepEqual([w.run("R1"), w.chats(), w.files(FOREIGN)], [undefined, [FOREIGN], kept]);
+  await w.stop();
+});
+
+test("the journal folder cannot be reached: the deletion stays open and is done once the folder is back", { ...NOT_ROOT, timeout: 240_000 }, async () => {
+  const w = await world();
+  await w.start(); // creates the database
+  await w.stop();
+  // A drive that is not mounted: the bridge cannot create the folder either.
+  const volumes = join(w.dir, "volumes");
+  w.journalDir = join(volumes, "drive", "journal");
+  mkdirSync(w.journalDir, { recursive: true });
+  const env = { CONDUIT_JOURNAL_DIR: w.journalDir, CONDUIT_RETENTION_DAYS: "30" };
+  // Expired and deleted by hand, there at the start or only afterwards; one stays.
+  w.chat(OLD, 40);
+  w.chat(CURRENT, 2);
+  w.chat(BUSY, 2);
+  const gone = [OLD, CURRENT, WORKING, IDLE];
+  for (const sid of [...gone, BUSY]) w.leave(sid);
+  w.leaveOverview([...gone, BUSY]);
+  const kept = w.files(BUSY);
+  renameSync(join(volumes, "drive"), join(w.dir, "away"));
+  chmodSync(volumes, 0o500);
+
+  await w.start(env);
+  const noted = w.sql((db) => db.prepare("SELECT session_id, journal_dir FROM chat_journals ORDER BY 1").all().map((r) => [r.session_id, r.journal_dir]));
+  assert.deepEqual(noted, [OLD, CURRENT, BUSY].map((sid) => [sid, w.journalDir]), "noted at the start");
+  w.chat(WORKING, 40);
+  w.chat(IDLE, 2);
+  const c = await w.client();
+  for (const sid of [CURRENT, IDLE]) assert.equal((await c.call("DELETE", `/api/sessions/${sid}`)).status, 200);
+  await until(() => !w.chats().includes(OLD) && !w.chats().includes(WORKING), "housekeeping", 90_000);
+  const open = gone.map((sid) => [sid, w.journalDir]);
+  assert.deepEqual([w.chats(), w.open()], [[BUSY], open]);
+  // Also when the 30 days are over before the folder is back.
+  await w.stop();
+  for (const sid of gone) w.age(sid, 31);
+  await w.start(env);
+  assert.deepEqual(w.open(), open);
+  await w.stop();
+
+  chmodSync(volumes, 0o700);
+  renameSync(join(w.dir, "away"), join(volumes, "drive"));
+  for (const sid of gone) assert.ok(Object.keys(w.files(sid)).length >= 2 && w.overview().includes(sid));
+  await w.start(env);
+  assert.deepEqual([gone.map((sid) => w.files(sid)), w.files(BUSY), w.open()], [[{}, {}, {}, {}], kept, []]);
+  assert.ok(gone.every((sid) => !w.overview().includes(sid)) && w.overview().includes(BUSY));
   await w.stop();
 });
 

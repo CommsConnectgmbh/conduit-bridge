@@ -4,7 +4,7 @@ import { VAPID_ENV_KEY } from "./bridge-secrets.mjs";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { existsSync, appendFileSync, statSync, writeFileSync, realpathSync, mkdtempSync, rmSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { randomUUID, createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
@@ -456,9 +456,12 @@ const journal = createJournal({
 });
 
 /** Real path of the configured journal folder, also with CONDUIT_JOURNAL=0
- *  (files from before still go with their chat); "" while there is none. */
+ *  (files from before still go with their chat). While it cannot be reached (a
+ *  drive not mounted yet) the path as configured, so the deletion of a chat
+ *  stays open until the folder is back. */
 function journalFolder() {
-  try { return realpathSync(journalDirFromEnv({ ...process.env, CONDUIT_JOURNAL: "" }, JOURNAL_DEFAULT_DIR)); } catch { return ""; }
+  const dir = resolve(journalDirFromEnv({ ...process.env, CONDUIT_JOURNAL: "" }, JOURNAL_DEFAULT_DIR));
+  try { return realpathSync(dir); } catch { return dir; }
 }
 
 /**
@@ -4013,7 +4016,7 @@ if (!PAIR_OWNER_EMAIL) {
 
 server.listen(PORT, HOST, () => {
   // Chats from before the folder was noted. Notes only, removes nothing.
-  try { const folder = journalFolder(); if (folder) noteMissingJournalFolders(folder); } catch (e) { log("error", "journal_folders_not_noted", { err: String(e?.message || e).slice(0, 120) }); }
+  try { noteMissingJournalFolders(journalFolder()); } catch (e) { log("error", "journal_folders_not_noted", { err: String(e?.message || e).slice(0, 120) }); }
   removeDeletedChatFiles();
   try { phase4?.start(); } catch (e) { log("error", "automations_start_failed", { err: String(e?.message || e).slice(0, 200) }); }
   try { claudeLogin?.start(); } catch (e) { log("error", "claude_login_start_failed", { err: String(e?.message || e).slice(0, 200) }); }
