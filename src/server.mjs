@@ -1848,7 +1848,7 @@ function armTurnDeadline(rt, inflight, stop) {
     if (inflight.done || (rt.inflight !== inflight && !inflight.held)) return;
     inflight.abortedByStall = true;   // reported as an abort, not a clean done
     inflight.deadlineHit = true;
-    inflight.errorMsg = `Stopped after the hard limit of ${Math.round(MAX_TURN_MS / 60000)} minutes.`;
+    inflight.errorMsg = stopMessage("deadline");
     log("warn", "turn_deadline_exceeded", { sid: rt.sid, ms: MAX_TURN_MS });
     if (!inflight.held) broadcast(rt, { type: "error", message: inflight.errorMsg, assistantMessageId: inflight.assistantId });
     try { stop(); } catch {}
@@ -1879,8 +1879,22 @@ function killChildHard(child, label) {
 function stopBackgroundWork(rt) {
   if (rt.inflight?.warm && !rt.inflight.done) return killInflight(rt, "client_stop"); // same process
   if (!warmPool?.isWorking(rt.sid)) return;
+  abortWarmTurns(rt, "client_stop");
   warmPool.stop(rt.sid);
   log("warn", "background_stopped", { sid: rt.sid });
+}
+
+/**
+ * Note on every open warm turn of the chat, live or held, that it is being
+ * stopped, and why. Always BEFORE its process gets the signal: a result that
+ * is already on its way must find the reason there (closeWarmTurn). The first
+ * reason wins: a later kill (a new prompt finding the stopped process) must not
+ * turn an emergency or user stop into "superseded".
+ */
+function abortWarmTurns(rt, reason) {
+  for (const t of [rt.inflight, ...(rt.heldFollowUps || [])]) {
+    if (t?.warm && !t.done) t.abortedByStop ||= reason;
+  }
 }
 
 function killInflight(rt, reason) {
@@ -1918,14 +1932,7 @@ function killInflight(rt, reason) {
     // entscheidet das Transport-Handle — hier steht nur noch „abbrechen".
     inf.proc.stop(`killInflight:${reason}`);
   } else if (inf.warm && warmPool) {
-    // Mark BOTH: stopRequested suppresses the one-shot retry, abortedByStop
-    // makes the turn report as aborted. The first version of this fix only
-    // covered the one-shot path, so on the warm path — the normal one — a
-    // cancelled turn still came back as a finished answer.
-    inf.stopRequested = true;
-    // The first reason wins: a later kill (a new prompt finding the stopped
-    // process) must not turn an emergency or user stop into "superseded".
-    inf.abortedByStop = inf.abortedByStop || reason;
+    abortWarmTurns(rt, reason);
     warmPool.stop(rt.sid);
   } else {
     return;
@@ -2136,12 +2143,14 @@ function stopMessage(reason) {
   if (reason === "client_stop") return "Stopped. The answer is incomplete.";
   if (reason === "orphan") return `Stopped after ${Math.round(ORPHAN_CHILD_GRACE_MS / 60000)} minutes in which no app was connected to the bridge (CONDUIT_ORPHAN_GRACE_MS). The answer is incomplete.`;
   if (reason === "emergency") return "Stopped by the emergency stop. The answer is incomplete.";
+  if (reason === "deadline") return `Stopped after the hard limit of ${Math.round(MAX_TURN_MS / 60000)} minutes.`;
   return "Interrupted. The answer is incomplete.";
 }
 function stopKind(reason) {
   if (reason === "client_stop") return "stopped";
   if (reason === "orphan") return "orphan";
   if (reason === "emergency") return "emergency";
+  if (reason === "deadline") return "deadline";
   if (reason === "dead_on_new_prompt") return "superseded";
   if (reason === "session_delete") return "deleted";
   return "interrupted";
@@ -2329,6 +2338,7 @@ function engageEmergencyStop(by) {
   for (const rt of runtime.values()) {
     dropped += rt.promptQueue?.length || 0;
     if (rt.inflight && !rt.inflight.done) stopped++;
+    abortWarmTurns(rt, "emergency"); // also turns behind another engine, see killAll below
     try { killInflight(rt, "emergency"); } catch (e) { log("error", "emergency_kill_failed", { sid: rt.sid, err: String(e?.message || e).slice(0, 200) }); }
     broadcast(rt, { type: "emergency", active: true, since: st.since });
   }
@@ -2488,10 +2498,17 @@ function releaseHeldFollowUps(rt) {
  * process, a stop, the deletion of the chat, the end of the bridge. Safe to
  * call again. It releases the turn's timers, stores how it ended, tells the
  * apps, and starts what waited behind it. After it the turn's handlers do
- * nothing any more.
+ * nothing any more. A turn that was stopped on purpose (abortWarmTurns) ends as
+ * stopped, whatever the caller saw last, a success included; the text that
+ * arrived is kept.
  */
 function closeWarmTurn(rt, inflight, { error = null, kind = null, state = error ? "error" : "ok" } = {}) {
   if (inflight.done) return;
+  if (inflight.abortedByStop) {
+    state = "error";
+    error = stopMessage(inflight.abortedByStop);
+    kind = stopKind(inflight.abortedByStop);
+  }
   inflight.done = true;
   inflight.errorMsg = error;
   clearWarmTimers(inflight);
@@ -2539,7 +2556,7 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
     engine: CLAUDE_ENGINE.id, model: model || rt.model || sess?.model || null,
     proc: null,             // warm: the pool owns the long-lived process
     // A turn the CLI started by itself has no prompt that could be run again.
-    warm: true, stopRequested: false, fellBack: opts.followUp === true,
+    warm: true, abortedByStop: null, fellBack: opts.followUp === true,
     readOnly: opts.readOnly === true,
     held: opts.held === true,   // see startFollowUpTurn
     lastOutputAt: Date.now(),
@@ -2571,8 +2588,8 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
     if (rt.inflight !== inflight || inflight.done || rt.deleted) return;
     // The emergency stop marks this turn stopped; checking it here as well
     // means no retry can start while it is on, whatever ordering got us here.
-    if (inflight.stopRequested || emergency.active) {
-      finishTurn(stopMessage(inflight.abortedByStop || "emergency"), stopKind(inflight.abortedByStop || "emergency"));
+    if (inflight.abortedByStop || emergency.active) {
+      finishTurn(stopMessage("emergency"), stopKind("emergency"));
       return;
     }
     if (!exited) {
@@ -2598,7 +2615,7 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
     // may already have changed files or sent something, and running the prompt
     // again would do it twice.
     if (!errorMsg && inflight.content === "" && !inflight.fellBack && !inflight.toolsStarted
-        && !inflight.stopRequested && rt.inflight === inflight) {
+        && !inflight.abortedByStop && rt.inflight === inflight) {
       log("warn", "warm_empty_turn_fallback", { sid: rt.sid });
       fallBackToOneShot();
       return;
@@ -2608,14 +2625,14 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
     // a visible error so the client shows a retry state, not a dead card.
     let finalKind = kind;
     let finalError = errorMsg;
-    if (!finalError && inflight.content === "" && !inflight.stopRequested) {
+    if (!finalError && inflight.content === "") {
       finalError = inflight.toolsStarted ? TURN_MESSAGES.emptyAfterTools : CLAUDE_ENGINE.messages.emptyTurn;
       finalKind = inflight.toolsStarted ? "empty_after_tools" : "empty";
     }
     closeWarmTurn(rt, inflight, { error: finalError, kind: finalKind });
   };
 
-  armTurnDeadline(rt, inflight, () => { inflight.stopRequested = true; warmPool.stop(rt.sid); });
+  armTurnDeadline(rt, inflight, () => { abortWarmTurns(rt, "deadline"); warmPool.stop(rt.sid); });
   const armStall = () => {
     inflight.lastOutputAt = Date.now();
     if (inflight.stallTimer) clearTimeout(inflight.stallTimer);
@@ -2665,29 +2682,13 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
       onPermissionDenied: open((names) => emitDeniedNotice(rt, inflight, CLAUDE_ENGINE, names)),
       onWaiting: open(armStall),
       onUsageEvent: open((ev) => { armStall(); applyResultUsage(rt, ev); }),
-      // A result that lands while a stop (Stop, emergency stop, orphan limit
-      // …) ends this process still counts as stopped, so journal and replay
-      // say it was stopped (the text that arrived is kept).
       onDone: (info) => {
-        if (inflight.deadlineHit) return finishTurn(inflight.errorMsg, "deadline");
-        if (inflight.abortedByStop) return finishTurn(stopMessage(inflight.abortedByStop), stopKind(inflight.abortedByStop));
-        if (info?.absorbed && !inflight.content) emitChunk(rt, inflight, TURN_MESSAGES.absorbed);
+        if (info?.absorbed && !inflight.content && !inflight.abortedByStop) emitChunk(rt, inflight, TURN_MESSAGES.absorbed);
         finishTurn(null);
       },
       onError: (msg, info) => {
-        // A held turn, or background work, stopped along with its process.
-        if (!inflight.stopRequested && (info?.reason === "stop" || (info?.reason === "shutdown" && emergency.active))) {
-          inflight.stopRequested = true;
-          inflight.abortedByStop = rt.inflight?.abortedByStop || (emergency.active ? "emergency" : "client_stop");
-        }
-        if (inflight.stopRequested) {
-          // Every stop is reported as one. Passing null for anything but a
-          // user stop recorded an interrupted turn (deadline, superseded,
-          // shutdown) as a finished answer.
-          finishTurn(inflight.deadlineHit ? inflight.errorMsg : stopMessage(inflight.abortedByStop),
-            inflight.deadlineHit ? "deadline" : stopKind(inflight.abortedByStop));
-          return;
-        }
+        // Stopped on purpose: never run again, closeWarmTurn says why it ended.
+        if (inflight.abortedByStop) return finishTurn(msg);
         // A stall is a *terminal* verdict from the pool watchdog, not an early
         // warm failure. Retrying it through the one-shot path re-ran a prompt
         // that had already been executing for 15 minutes — with
