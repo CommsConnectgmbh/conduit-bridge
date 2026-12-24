@@ -8,6 +8,7 @@
 //   {"wait": ms}    pause
 //   {"waitFile": p} wait until that file exists
 //   {"exit": code}  die on the spot
+//   {"onTerm": [e]} print these events on SIGTERM and exit then
 //   "noPrompt"      exit with code 3 if a prompt has arrived that no step took
 // A process started with --resume runs <session id>-2.json from the folder.
 // FAKE_CLAUDE_NO_REPLAY=1 makes it a CLI that does not know
@@ -43,6 +44,7 @@ for (const s of steps) {
   } else if (s === "noPrompt") {
     if (prompts.length) { process.stderr.write("a prompt arrived too early\n"); process.exit(3); }
   } else if ("exit" in s) process.exit(s.exit);
+  else if (s.onTerm) process.on("SIGTERM", () => { process.stdout.write(s.onTerm.map((e) => JSON.stringify(e) + "\n").join(""), () => process.exit(143)); });
   else if (s.wait) await sleep(s.wait);
   else if (s.waitFile) { while (!existsSync(s.waitFile)) await sleep(20); }
   else out(s);

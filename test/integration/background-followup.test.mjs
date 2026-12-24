@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import http from "node:http";
 import net from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import WebSocket from "ws";
 import { generateKeyPair } from "../../src/e2e-noise.mjs";
 import { connect, KIND, SUBPROTOCOL } from "../../src/e2e.mjs";
@@ -491,6 +492,55 @@ for (const end of ["stall", "crash"]) {
     await settled((p) => !p.procs[sid] && p.chats[sid].every((r) => !r.live && !r.held && !r.queue), "the chat is free");
     assert.equal(bridge.logs.text.split("\n").filter((l) => l.includes("warm_fallback_oneshot") && l.includes(sid)).length, 1);
     c.close();
+  });
+}
+
+// A result that still arrives after a stop was sent to the process does not turn
+// the stopped turn into a finished answer. Which turn of the process it is:
+//   answer      the prompt's
+//   own         claude's own, the running answer
+//   held        claude's own, behind another engine
+//   heldPrompt  claude's own, behind a prompt the same claude has not taken yet
+const LATE = {
+  "a user stop": { phases: ["answer", "own", "heldPrompt"], message: /^Stopped\. /, kind: "stopped", stop: (c) => c.send({ type: "stop" }) },
+  "a background stop": { phases: ["answer", "own", "held", "heldPrompt"], message: /^Stopped\. /, kind: "stopped", stop: (c) => c.send({ type: "stop", scope: "background" }) },
+  "the emergency stop": { phases: ["answer", "own", "held", "heldPrompt"], message: /emergency stop/, kind: "emergency", stop: (c) => c.call("POST", "/api/emergency-stop") },
+};
+for (const [name, how] of Object.entries(LATE)) for (const phase of how.phases) {
+  test(`a late success after ${name} does not finish the stopped turn: ${phase}`, { skip: !POSIX, timeout: 60_000 }, async (t) => {
+    if (!bridge) { bridge = await startBridge({ warm: true, env: tableEnv() }); await logged("", "warm_replay_support", 1, "true"); }
+    const n = ++chatNo, sid = chat(10).slice(0, 24) + String(n).padStart(12, "0"), init = { ...INIT, session_id: sid };
+    const late = { onTerm: [delta(" and more"), phase === "answer" ? RESULT : QUEUED_RESULT] };
+    script(sid, phase === "answer" ? [init, "prompt", "replay", late, delta("half a report"), at("never")]
+      : [init, "prompt", "replay", tasks("b1"), delta("started"), RESULT, late, ...(phase === "heldPrompt" ? ["prompt"] : [at(`${sid}-own`)]), tasks(), init,
+        { type: "stream_event", event: { type: "message_start" }, parent_tool_use_id: null }, delta("half a report"), at("never")]);
+    // Nothing may be run again; if something is, it shows as an answer.
+    script(`${sid}-2`, [init, "prompt", "replay", delta("ran again"), RESULT, at("never")]);
+    const c = await chatClient(sid);
+    await c.prompt(`P${n}`);
+    if (phase !== "answer") await c.waitFor(isTerminal(`a-P${n}`), "the first answer");
+    let answerOther;
+    if (phase === "held") { await askOther(c, `O${n}`); answerOther = await ollamaAsked(); }
+    if (phase === "heldPrompt") await c.prompt(`Q${n}`);
+    if (phase === "own" || phase === "held") go(`${sid}-own`);
+    if (phase.startsWith("held")) await logged(sid, "warm_follow_up_held");
+    else await c.waitFor((f) => f.type === "chunk" && f.text === "half a report", "its text");
+
+    t.after(async () => { if (name.includes("emergency")) await c.call("POST", "/api/emergency-release"); await c.close(); });
+    await how.stop(c);
+    await logged(sid, "warm_exit");
+    if (phase === "held") { answerOther(); await c.waitFor(isTerminal(`a-O${n}`), "the other answer"); }
+    if (phase !== "answer") await c.waitFor((f) => f.type === "resumed", "claude's own turn");
+    const aid = phase === "answer" ? `a-P${n}` : c.frames.find((f) => f.type === "resumed").assistantMessageId;
+    const end = await c.waitFor(isTerminal(aid), "its end");
+    assert.equal(end.type, "error", "reported as finished");
+    assert.match(end.message, how.message);
+    const rows = await assistantRows(c, sid);
+    assert.deepEqual(rows.find((r) => r[0] === aid), [aid, "half a report and more", "error"]);
+    if (phase === "heldPrompt") assert.deepEqual(rows.find((r) => r[0] === `a-Q${n}`), [`a-Q${n}`, "", "error"]);
+    const db = new DatabaseSync(join(dir, "db", "db.sqlite"), { readOnly: true });
+    try { assert.equal(db.prepare("SELECT end_kind FROM messages WHERE id = ?").get(aid).end_kind, how.kind); } finally { db.close(); }
+    assert.ok(!rows.some((r) => r[1].includes("ran again")) && !bridge.logs.text.split("\n").some((l) => l.includes(sid) && l.includes("warm_fallback")), "nothing runs again");
   });
 }
 
