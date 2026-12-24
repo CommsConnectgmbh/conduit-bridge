@@ -62,16 +62,13 @@ export function readHousekeepingPolicy(env = process.env, { serviceLogDirDefault
  * `keep`: Session-Ids mit laufendem oder wartendem Turn. Die bleiben, auch wenn
  * sie zu alt sind; der nächste Durchlauf erwischt sie.
  *
- * `onDelete(id)`: in derselben Transaktion, je tatsächlich entferntem Chat. Hier
- * wird vorgemerkt, was außerhalb der Datenbank zu ihm liegt (Journal,
- * Arbeitsstände); wirft es, bleibt alles stehen.
- * `onDeleted(ids)`: nach dem COMMIT, nur wenn Chats entfernt wurden.
+ * `onDelete(id)`: je tatsächlich entferntem Chat, in derselben Transaktion;
+ * wirft es, bleibt alles stehen.
  *
  * Gibt zurück, wie viele Chats und Audit-Zeilen entfernt wurden.
  */
-export function purgeExpiredHistory(db, { chatDays = 0, auditDays = 0, now = Date.now(), keep = new Set(), onDelete = null, onDeleted = null } = {}) {
+export function purgeExpiredHistory(db, { chatDays = 0, auditDays = 0, now = Date.now(), keep = new Set(), onDelete = null } = {}) {
   const out = { sessions: 0, audit: 0 };
-  const deleted = [];
   if (!(chatDays > 0) && !(auditDays > 0)) return out;
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -88,7 +85,6 @@ export function purgeExpiredHistory(db, { chatDays = 0, auditDays = 0, now = Dat
         if (!del.run(r.id).changes) continue;
         onDelete?.(r.id);
         out.sessions++;
-        deleted.push(r.id);
       }
     }
     if (auditDays > 0) {
@@ -111,7 +107,6 @@ export function purgeExpiredHistory(db, { chatDays = 0, auditDays = 0, now = Dat
     // freigegebenen Seiten in der Datenbank selbst.
     try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
   }
-  if (deleted.length) onDeleted?.(deleted);
   return out;
 }
 

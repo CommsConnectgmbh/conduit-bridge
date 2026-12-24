@@ -14,7 +14,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   appendAssistant, createScheduleSession, listMessages, insertAssistantPlaceholder, insertUserMessage, kvGet, kvSet, setMessageStatus,
   setTurnEnd, setTurnOrigin, savePushSubscription, deletePushSubscription, deletePushEndpoint, pushSubscriptionsForDevice,
-  pushSubscriptionsForOwner, recordPushResult, sessionOwner, turnsBetween, turnMetaSince,
+  pushSubscriptionsForOwner, recordPushResult, turnsBetween, turnMetaSince,
 } from "./db.mjs";
 import { createAutomations } from "./automations.mjs";
 import { runIsolatedClaude } from "./isolated-claude.mjs";
@@ -118,9 +118,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     setMessageStatus(sid, assistantId, ok ? "ok" : "error", ok ? null : (FAILURE_SUMMARY[r.errorClass] || FAILURE_SUMMARY.summarize_failed));
     setTurnEnd(sid, assistantId, ok ? null : "agent_error", 0);
     if (r.errorClass === "profile_mismatch") log("error", "scheduled_profile_mismatch", { automation: automation.id, problems: r.problems });
-    // The chat may have been deleted while the model was writing; its journal
-    // must not come back.
-    journal?.enabled && sessionOwner(sid) && journal.turnFinished(sid, {
+    journal?.enabled && journal.turnFinished(sid, {
       state: ok ? "ok" : "error", kind: ok ? null : "agent_error", assistantId, userMessageId: userId, engine: "claude",
       model: claudeModel || null, startedAt, chars: (r.text || "").length, steps: [], ts: Date.now(), origin: "schedule", profile: "scheduled",
     });

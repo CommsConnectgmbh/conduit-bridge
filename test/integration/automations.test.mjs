@@ -21,7 +21,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import net from "node:net";
-import { DatabaseSync } from "node:sqlite";
 import WebSocket from "ws";
 import { generateKeyPair } from "../../src/e2e-noise.mjs";
 import { connect, KIND, SUBPROTOCOL } from "../../src/e2e.mjs";
@@ -360,10 +359,6 @@ test("scheduled briefing end to end, follow-up, profile check, emergency stop, s
   assert.equal(alive(pid2), false, "collect outlived the bridge");
 });
 
-// 3.9.0: the briefing set up in the app, on the real path (no automations.json,
-// a GitHub connection, the real scheduled summary). Switching it off while it
-// collects lets that run finish with the settings it started with; the PR
-// becomes a to-do of the owner.
 test("a chat deleted while its scheduled run is writing gets no journal back", { skip: !POSIX, timeout: 120_000 }, async () => {
   bridge = await startBridge();
   const c = await pairedClient();
@@ -377,11 +372,6 @@ test("a chat deleted while its scheduled run is writing gets no journal back", {
   assert.equal(files().length, 1);
   assert.equal((await c.call("DELETE", `/api/sessions/${sid}`)).head.status, 200);
   assert.deepEqual(files(), []);
-  // The model answers only after the removal is over, so nothing but the
-  // missing chat keeps the end of the run out of the journal.
-  const open = () => { const db = new DatabaseSync(join(dir, "db", "db.sqlite")); try { return db.prepare("SELECT COUNT(*) AS n FROM journal_cleanup").get().n; } finally { db.close(); } };
-  for (let i = 0; i < 400 && open(); i++) await sleep(100);
-  assert.equal(open(), 0);
   writeFileSync(join(dir, "go"), "");
   await waitRun(c, "wait", (r) => r.state === "done", "run done");
   assert.deepEqual(files(), []);
@@ -389,6 +379,10 @@ test("a chat deleted while its scheduled run is writing gets no journal back", {
   await stopBridge();
 });
 
+// 3.9.0: the briefing set up in the app, on the real path (no automations.json,
+// a GitHub connection, the real scheduled summary). Switching it off while it
+// collects lets that run finish with the settings it started with; the PR
+// becomes a to-do of the owner.
 test("app briefing: runs without automations.json, survives being switched off mid-run, GitHub PR becomes a to-do", { skip: !POSIX, timeout: 120_000 }, async () => {
   await stopBridge();
   const { renameSync } = await import("node:fs");

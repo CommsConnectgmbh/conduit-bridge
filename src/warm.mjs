@@ -68,8 +68,6 @@ export function createWarmPool({
   // While a hook runs, the clock allows this long instead (the CLI's own hook
   // timeout applies first); a hook that never answers still ends the turn.
   hookMaxMs = 600_000,
-  // Told about every process started (sid, child).
-  onSpawn = null,
   // Told when a turn is given up this way (sid, seconds, stderr tail).
   onNoReply = null,
 }) {
@@ -405,7 +403,6 @@ export function createWarmPool({
     }
     p.exited = new Promise((resolve) => { p.markExited = resolve; });
     procs.set(sid, p);
-    onSpawn?.(sid, child);
     child.stdout.on("data", (d) => onStdout(p, d));
     child.stderr.on("data", (d) => {
       p.stderrBuf += d.toString("utf8");

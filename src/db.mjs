@@ -182,24 +182,39 @@ db.exec(`
   );
 `);
 
-// Deleted chats whose files (journal, checkpoints, overview) are not all gone
-// yet, and the agent processes that may still write some (chat-cleanup.mjs).
-// Without foreign keys on purpose: both outlive the chat. An older bridge
-// ignores the tables; the next newer one carries on with what is in them.
+// Which chats were deleted, and where each chat's journal is. One row per chat
+// and folder, written before the first journal entry goes there; deleting the
+// chat sets deleted_at in the same transaction. The files are removed for as
+// long as journal_dir is set ('': the chat had no journal folder); afterwards
+// the row stays with the id alone, so that id is never given to a new chat.
+// No foreign key on purpose: the row outlives the chat.
 db.exec(`
-  CREATE TABLE IF NOT EXISTS journal_cleanup (
-    session_id   TEXT PRIMARY KEY,
-    requested_at INTEGER NOT NULL,
-    journal_dirs TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS agent_processes (
-    pid        INTEGER PRIMARY KEY,
-    session_id TEXT NOT NULL,
-    started_at INTEGER NOT NULL
+  CREATE TABLE IF NOT EXISTS chat_journals (
+    session_id  TEXT NOT NULL,
+    journal_dir TEXT,
+    deleted_at  INTEGER,
+    UNIQUE (session_id, journal_dir)
   );
 `);
 
 const Q = {
+  journalFolderAdd: db.prepare(`INSERT OR IGNORE INTO chat_journals (session_id, journal_dir) VALUES (?, ?)`),
+  journalFolderAddMissing: db.prepare(`
+    INSERT INTO chat_journals (session_id, journal_dir)
+    SELECT s.id, ? FROM sessions s
+    WHERE NOT EXISTS (SELECT 1 FROM chat_journals c WHERE c.session_id = s.id AND c.journal_dir IS NOT NULL)
+  `),
+  chatDeleted: db.prepare(`UPDATE chat_journals SET deleted_at = ? WHERE session_id = ? AND journal_dir IS NOT NULL`),
+  chatDeletedAdd: db.prepare(`INSERT INTO chat_journals (session_id, journal_dir, deleted_at) VALUES (?, ?, ?)`),
+  isDeletedChat: db.prepare(`SELECT 1 FROM chat_journals WHERE session_id = ? AND deleted_at IS NOT NULL LIMIT 1`),
+  // Not for a chat that exists: an older bridge does not know this table and
+  // may have used the id again.
+  deletedChatFolders: db.prepare(`
+    SELECT session_id, journal_dir, deleted_at FROM chat_journals c
+    WHERE deleted_at IS NOT NULL AND journal_dir IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = c.session_id)
+  `),
+  chatFolderDone: db.prepare(`UPDATE chat_journals SET journal_dir = NULL WHERE session_id = ? AND journal_dir = ?`),
   upsertSessionGuarded: db.prepare(`
     INSERT INTO sessions (id, user_email, title, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?)
@@ -264,16 +279,6 @@ const Q = {
   kvGet: db.prepare(`SELECT value FROM bridge_kv WHERE key = ?`),
   kvSet: db.prepare(`INSERT INTO bridge_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`),
   deleteSession: db.prepare(`DELETE FROM sessions WHERE id = ? AND user_email = ?`),
-  cleanupGet: db.prepare(`SELECT journal_dirs FROM journal_cleanup WHERE session_id = ?`),
-  cleanupSet: db.prepare(`
-    INSERT INTO journal_cleanup (session_id, requested_at, journal_dirs) VALUES (?, ?, ?)
-    ON CONFLICT(session_id) DO UPDATE SET requested_at = excluded.requested_at, journal_dirs = excluded.journal_dirs
-  `),
-  cleanupList: db.prepare(`SELECT session_id, requested_at, journal_dirs FROM journal_cleanup ORDER BY requested_at`),
-  cleanupDone: db.prepare(`DELETE FROM journal_cleanup WHERE session_id = ?`),
-  agentAdd: db.prepare(`INSERT OR REPLACE INTO agent_processes (pid, session_id, started_at) VALUES (?, ?, ?)`),
-  agentGone: db.prepare(`DELETE FROM agent_processes WHERE pid = ?`),
-  agentList: db.prepare(`SELECT pid, started_at FROM agent_processes WHERE ?1 IS NULL OR session_id = ?1`),
   insertMessage: db.prepare(`INSERT INTO messages (id, session_id, role, content, ts) VALUES (?, ?, ?, ?, ?)`),
   insertAssistant: db.prepare(`INSERT INTO messages (id, session_id, role, content, ts, reply_to, model, turn_status, engine) VALUES (?, ?, 'assistant', '', ?, ?, ?, ?, ?)`),
   // A clean 'ok' may only replace a non-terminal state. Late writers exist (a
@@ -472,6 +477,7 @@ export function ensureSession(sid, email, title = "Neuer Chat") {
     Q.touchSession.run(now, sid);
     return existing;
   }
+  if (isDeletedChat(sid)) return null;
   // Guarded upsert: the plain ON CONFLICT branch bumped updated_at even when
   // the row belonged to someone else, which reorders their session list and
   // shifts "most recently active" — the signal pairing used to resolve an owner.
@@ -604,14 +610,14 @@ export function sessionOwner(sid) {
 }
 
 /**
- * Delete a chat and, in the same transaction, note that its files have to go
- * too. Either both are stored or neither is.
+ * Delete a chat and note it as deleted, in one transaction. `journalFolder`:
+ * where to look for its journal if no folder was noted for it yet.
  */
-export function deleteSession(sid, email, journalDir = null) {
+export function deleteSession(sid, email, journalFolder = "") {
   db.exec("BEGIN IMMEDIATE");
   try {
     const r = Q.deleteSession.run(sid, email);
-    if (r.changes) queueJournalCleanup(sid, journalDir);
+    if (r.changes) noteChatDeleted(sid, journalFolder);
     db.exec("COMMIT");
     return r;
   } catch (e) {
@@ -620,41 +626,36 @@ export function deleteSession(sid, email, journalDir = null) {
   }
 }
 
-/**
- * Note that the files of chat `sid` have to go. Call it inside the transaction
- * that deletes the chat. `journalDir` is where its journal is now; the folder
- * is stored because the setting may change before the job is done.
- */
-export function queueJournalCleanup(sid, journalDir = null) {
-  const dirs = new Set(parseDirs(Q.cleanupGet.get(sid)?.journal_dirs));
-  if (journalDir) dirs.add(journalDir);
-  Q.cleanupSet.run(sid, Date.now(), JSON.stringify([...dirs]));
+/** Call inside the transaction that deletes the chat. */
+export function noteChatDeleted(sid, journalFolder = "") {
+  const now = Date.now();
+  if (!Q.chatDeleted.run(now, sid).changes) Q.chatDeletedAdd.run(sid, journalFolder, now);
 }
 
-function parseDirs(text) {
-  try { return JSON.parse(text).filter((d) => typeof d === "string" && d); } catch { return []; }
+/** Was a chat with this id deleted? Clients choose the id of a new chat, so
+ *  this has to be asked before one is created. */
+export function isDeletedChat(sid) {
+  return !!Q.isDeletedChat.get(sid);
 }
 
-/** Open jobs, oldest first. */
-export function listJournalCleanups() {
-  return Q.cleanupList.all().map((r) => ({ sid: r.session_id, requestedAt: r.requested_at, journalDirs: parseDirs(r.journal_dirs) }));
+/** The journal of chat `sid` is about to be written in `folder`. */
+export function noteJournalFolder(sid, folder) {
+  Q.journalFolderAdd.run(sid, folder);
 }
 
-export function finishJournalCleanup(sid) {
-  Q.cleanupDone.run(sid);
+/** Chats from before this table existed: their journal is in `folder`. */
+export function noteMissingJournalFolders(folder) {
+  return Q.journalFolderAddMissing.run(folder).changes;
 }
 
-export function recordAgentProcess(sid, pid, startedAt) {
-  Q.agentAdd.run(pid, sid, startedAt);
+/** Deleted chats whose files are (still) being removed, one entry per folder. */
+export function deletedChatFolders() {
+  return Q.deletedChatFolders.all().map((r) => ({ sid: r.session_id, folder: r.journal_dir, deletedAt: r.deleted_at }));
 }
 
-export function forgetAgentProcess(pid) {
-  Q.agentGone.run(pid);
-}
-
-/** Recorded agent processes of one chat, or of all. */
-export function agentProcesses(sid = null) {
-  return Q.agentList.all(sid).map((r) => ({ pid: r.pid, startedAt: r.started_at }));
+/** Nothing left to do in this folder; the id stays noted. */
+export function finishDeletedChatFolder(sid, folder) {
+  Q.chatFolderDone.run(sid, folder);
 }
 
 export function listMessages(sid, email) {

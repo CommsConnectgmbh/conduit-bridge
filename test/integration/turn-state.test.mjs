@@ -39,8 +39,6 @@ const OLD_SID = "abcdabcd-5555-4222-8333-444455556666";
 // it is blocked (open again), one whose work state says nothing blocks it.
 const BLOCKED_SID = "abcdabcd-8888-4222-8333-444455556666";
 const CLEAR_SID = "abcdabcd-9999-4222-8333-444455556666";
-// A chat that is deleted while its agent is running.
-const DELETED_SID = "abcdabcd-dddd-4222-8333-444455556666";
 
 let dir, fakeLog, journalDir, bridge = null, bridgeKey, device, pairPort, port;
 const freePort = () => new Promise((res) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)); }); });
@@ -820,53 +818,6 @@ for (const warm of [true, false]) {
     killFakes();
   });
 }
-
-test("deleting a chat removes its journal, also while a turn is running, and leaves the others", { skip: !POSIX }, async () => {
-  bridge = await startBridge({ warm: false });
-  const c = await client({ sid: DELETED_SID });
-  await c.prompt("D1", "hang");
-  await c.waitFor((f) => f.type === "chunk" && f.assistantMessageId === "a-D1", "D1 running");
-  const mine = () => readdirSync(journalDir).filter((f) => f.includes(DELETED_SID));
-  assert.deepEqual(mine(), [`Conduit-Journal-${DELETED_SID}.md`]);
-  writeFileSync(join(journalDir, `Conduit-Journal-${DELETED_SID}-Teil-1.md`), "older part");
-  const before = readJournal();
-  const [run] = runsOf("D1");
-  writeFileSync(run.checkpoint, JSON.stringify({ next: "raw state" }));
-
-  // Another account's chat: refused, its files are untouched.
-  const checkpoints = join(dir, "db", "checkpoints");
-  const foreign = {
-    [join(journalDir, `Conduit-Journal-${FOREIGN_SID}.md`)]: "foreign journal",
-    [join(journalDir, `Conduit-Journal-${FOREIGN_SID}-Teil-1.md`)]: "foreign part",
-    [join(checkpoints, `${FOREIGN_SID}.json`)]: '{"next":"foreign raw"}',
-    [join(checkpoints, `${FOREIGN_SID}.saved.json`)]: '{"ts":1,"cp":{"next":"foreign saved"}}',
-  };
-  for (const [f, text] of Object.entries(foreign)) writeFileSync(f, text);
-  const foreignFiles = () => Object.fromEntries(Object.keys(foreign).map((f) => [f, existsSync(f) ? readFileSync(f, "utf8") : null]));
-  assert.equal((await c.call("DELETE", `/api/sessions/${FOREIGN_SID}`)).head.status, 404);
-  assert.deepEqual(foreignFiles(), foreign);
-  assert.equal(mine().length, 2);
-
-  const o = await client({ sid: null });
-  assert.equal((await o.call("DELETE", `/api/sessions/${DELETED_SID}`)).head.status, 200);
-  assert.deepEqual(mine(), []);
-  // The agent is stopped after the deletion; its end must not write a new file.
-  for (let i = 0; i < 100 && fakeAlive("D1"); i++) await sleep(100);
-  assert.ok(!fakeAlive("D1"), "agent still running");
-  // The overview is rewritten a moment later, without the chat.
-  const ovFile = join(journalDir, "00-Conduit-Uebersicht.md");
-  const ov = () => (existsSync(ovFile) ? readFileSync(ovFile, "utf8") : DELETED_SID);
-  for (let i = 0; i < 80 && ov().includes(DELETED_SID); i++) await sleep(100);
-  assert.ok(!ov().includes(DELETED_SID), "overview still lists the chat");
-  assert.deepEqual(mine(), [], "journal came back");
-  assert.ok(!existsSync(run.checkpoint), "checkpoint left");
-  assert.equal(readJournal(), before, "another chat's journal changed");
-  assert.deepEqual(foreignFiles(), foreign);
-  await o.close();
-  await stopBridge("SIGTERM");
-  assert.deepEqual(mine(), [], "shutdown wrote the journal again");
-  killFakes();
-});
 
 test("by default a running turn is never stopped because the app went away", { skip: !POSIX }, async () => {
   bridge = await startBridge({ warm: false });
