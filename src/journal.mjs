@@ -682,14 +682,15 @@ export function createJournal({ dir, cleanDir = dir, checkpointDir = null, log =
       const failed = new Map(); // sid, or null for a whole folder -> error
       for (const folder of dirs) {
         try {
-          for (const f of entriesOf(folder)) {
+          const entries = entriesOf(folder);
+          for (const f of entries) {
             const id = idOf(f);
             if (!byId.has(id)) continue;
             const p = join(folder, f.name);
             try { if (f.isDirectory()) rmSync(p, { recursive: true }); else unlinkSync(p); }
             catch (e) { if (e?.code !== "ENOENT") failed.set(byId.get(id), e); }
           }
-          also(folder);
+          also(folder, entries);
         } catch (e) { failed.set(null, e); }
       }
       for (const sid of [null, ...sids]) {
@@ -701,8 +702,8 @@ export function createJournal({ dir, cleanDir = dir, checkpointDir = null, log =
     clear("journal_delete", new Set([cleanDir, ...folders].filter(Boolean)), (f) => {
       if (f.isDirectory() || !f.name.startsWith(JOURNAL_PREFIX) || !f.name.endsWith(".md")) return null;
       return f.name.slice(JOURNAL_PREFIX.length, -3).replace(/-Teil-\d+$/, "");
-    }, (folder) => {
-      for (const f of entriesOf(folder)) if (OVERVIEW_TMP.test(f.name)) rmSync(join(folder, f.name), { force: true });
+    }, (folder, entries) => {
+      for (const f of entries) if (OVERVIEW_TMP.test(f.name)) rmSync(join(folder, f.name), { force: true });
       if (folder !== dir) strikeFromOverview(folder, byId);
     });
     // The checkpoint folder is the bridge's own, so everything named after the
