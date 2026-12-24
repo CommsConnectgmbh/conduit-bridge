@@ -1506,10 +1506,10 @@ async function handleApi(req, res, u, auth) {
       // live child and wipe its reconnect state.
       if (!r.changes) return json(res, 404, { ok: false, error: "not found" });
       if (journal.enabled) {
-        journal.sessionEvent(sid, "deleted");
-        // The agent's raw checkpoint file goes with the chat; the filtered
-        // journal stays (it is the record that the chat existed and ended).
-        journal.forgetCheckpoints(sid);
+        // The journal and the agent's checkpoints are about this chat only, so
+        // they go with it. rt.deleted below keeps a turn that is still being
+        // stopped from writing them again.
+        journal.forgetSession(sid);
         scheduleOverview();
       }
       const rt = runtime.get(sid);
@@ -1921,7 +1921,7 @@ function emitActivityEnd(rt, inflight, block) {
   // file with a tool). Picked up right away, so a crash a minute later still
   // leaves it in the journal.
   // A new checkpoint changes the overview's "next step" for this chat.
-  if (journal.enabled) { try { if (journal.ingestCheckpoint(rt.sid, { assistantId: inflight.assistantId })) scheduleOverview(); } catch {} }
+  if (journal.enabled && !rt.deleted) { try { if (journal.ingestCheckpoint(rt.sid, { assistantId: inflight.assistantId })) scheduleOverview(); } catch {} }
 }
 
 // Delta/snapshot guard: Claude CLI can emit either real deltas or cumulative
@@ -2034,7 +2034,7 @@ function recordTurnAccepted(rt, t) {
   if (t.state === "running") {
     try { setMessageStatus(rt.sid, t.assistantId, "running"); } catch {}
   }
-  if (journal.enabled) journal.turnAccepted(rt.sid, { ...t, ts: Date.now() });
+  if (journal.enabled && !rt.deleted) journal.turnAccepted(rt.sid, { ...t, ts: Date.now() });
   scheduleOverview();
 }
 
@@ -2064,7 +2064,7 @@ function recordTurnEnd(rt, inflight, state, { error = null, kind = null } = {}) 
     steps = auditForAssistant(rt.sid, inflight.assistantId);
     setTurnEnd(rt.sid, inflight.assistantId, state === "ok" ? null : (kind || null), steps.length);
   } catch {}
-  if (!journal.enabled) return;
+  if (!journal.enabled || rt.deleted) return;
   scheduleOverview();
   // A checkpoint saved in the last step, before the end is journaled.
   try { journal.ingestCheckpoint(rt.sid, { assistantId: inflight.assistantId }); } catch {}
@@ -3531,15 +3531,21 @@ function maybeSelfUpdate() {
 
 // Retention and service log rotation, hourly and once shortly after boot.
 // Sessions with a running or queued turn are skipped this round.
+const sessionExists = historyDb.prepare("SELECT 1 FROM sessions WHERE id = ?");
 function runHousekeeping() {
   const keep = new Set();
   for (const [sid, r] of runtime) {
     if ((r.inflight && !r.inflight.done) || r.promptQueue?.length) keep.add(sid);
   }
   try {
-    const purged = purgeExpiredHistory(historyDb, { chatDays: HOUSEKEEPING.chatDays, auditDays: HOUSEKEEPING.auditDays, keep });
+    const purged = purgeExpiredHistory(historyDb, { chatDays: HOUSEKEEPING.chatDays, auditDays: HOUSEKEEPING.auditDays, keep, onDeleted: (ids) => {
+      if (!journal.enabled) return;
+      for (const sid of ids) journal.forgetSession(sid);
+      scheduleOverview();
+    } });
     if (purged.sessions || purged.audit) log("info", "retention_purged", purged);
   } catch (e) { log("error", "retention_failed", { err: String(e?.message || e) }); }
+  try { journal.sweepForgotten((sid) => !!sessionExists.get(sid)); } catch (e) { log("warn", "journal_sweep_failed", { err: String(e?.message || e).slice(0, 120) }); }
   try { todos?.purge(); } catch (e) { log("error", "todos_purge_failed", { err: String(e?.message || e).slice(0, 120) }); }
   try {
     const n = gcPasteDir();

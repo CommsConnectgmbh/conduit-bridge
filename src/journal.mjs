@@ -321,6 +321,8 @@ export function createJournal({ dir, checkpointDir = null, log = () => {}, now =
   const latest = new Map();
   // sid -> entry whose save failed; retried on the next ingest
   const unsaved = new Map();
+  // sid of a deleted chat -> when; its files get one more pass (sweepForgotten)
+  const forgotten = new Map();
   // journal files already made owner-only by this process
   const tightened = new Set();
 
@@ -659,6 +661,46 @@ export function createJournal({ dir, checkpointDir = null, log = () => {}, now =
   }
 
   /**
+   * Remove everything kept about a session: the journal with all its parts and
+   * the checkpoints (the chat was deleted, or its retention period is over).
+   * Only file names the bridge gives out itself are touched, so other files in
+   * a shared journal folder stay. Returns false when something could not be
+   * removed; status() then reports it until sweepForgotten() succeeds.
+   */
+  function forgetSession(sid) {
+    if (!enabled) return true;
+    if (!forgotten.has(sid)) forgotten.set(sid, now());
+    forgetCheckpoints(sid);
+    const live = `${JOURNAL_PREFIX}${safeId(sid)}`;
+    let ok = !errors.has(errKey("checkpoint_delete", sid));
+    let failure = null;
+    try {
+      for (const f of existsSync(dir) ? readdirSync(dir) : []) {
+        if (!f.startsWith(live) || !/^(-Teil-\d+)?\.md$/.test(f.slice(live.length))) continue;
+        try { rmSync(join(dir, f), { force: true }); } catch (e) { failure = e; }
+      }
+    } catch (e) { failure = e; }
+    tightened.delete(fileFor(sid));
+    succeeded("write", sid);
+    if (failure) { ok = false; fail("journal_delete", failure, sid); }
+    else succeeded("journal_delete", sid);
+    return ok;
+  }
+
+  /**
+   * Second pass over sessions forgotten earlier: retries what could not be
+   * removed, and catches a checkpoint the agent still wrote while it was being
+   * stopped (hence not before a minute has passed). `exists(sid)`: the chat is
+   * there again, its files are kept.
+   */
+  function sweepForgotten(exists = () => false) {
+    for (const [sid, at] of [...forgotten]) {
+      if (now() - at < 60_000) continue;
+      if (exists(sid) || forgetSession(sid)) forgotten.delete(sid);
+    }
+  }
+
+  /**
    * One overview file for all chats: what is running, what needs a look, what
    * finished, each with the journal file to open and the agent's last saved
    * work state. Rewritten as a whole (temporary file, then rename), so a
@@ -769,7 +811,7 @@ export function createJournal({ dir, checkpointDir = null, log = () => {}, now =
 
   return {
     enabled, dir: enabled ? dir : null, fileFor, checkpointFileFor,
-    turnAccepted, turnFinished, sessionEvent, ingestCheckpoint, lastCheckpoint, forgetCheckpoints,
+    turnAccepted, turnFinished, sessionEvent, ingestCheckpoint, lastCheckpoint, forgetCheckpoints, forgetSession, sweepForgotten,
     agentContext, agentEnv, writeOverview, status,
   };
 }

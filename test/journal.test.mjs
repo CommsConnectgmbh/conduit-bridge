@@ -182,6 +182,71 @@ test("checkpoints: read when changed, journaled once, survive a restart, never t
   } finally { done(); }
 });
 
+test("a deleted chat takes its journal, all parts and checkpoints along; nothing else goes", () => {
+  const { d, done } = tmp();
+  try {
+    const dir = join(d, "shared");
+    const cpDir = join(d, "cp");
+    const OTHER = SID.replace("abcdabcd", "abcdabce");
+    let t = 1_000_000;
+    const j = createJournal({ dir, checkpointDir: cpDir, maxFileBytes: 2000, now: () => t });
+    for (const sid of [SID, OTHER]) {
+      writeFileSync(j.agentEnv(sid).CONDUIT_CHECKPOINT_FILE, JSON.stringify({ next: "step 2" }));
+      assert.ok(j.ingestCheckpoint(sid));
+      for (let i = 0; i < 40; i++) j.turnAccepted(sid, { state: "running", assistantId: `a-${i}`, userMessageId: `u-${i}` });
+    }
+    // Not the bridge's own names, in a folder people share.
+    const foreign = [`Conduit-Journal-${SID}-Teil-1.md.bak`, `Conduit-Journal-${SID}-notes.md`, `Conduit-Journal-${SID}0.md`, "Conduit-Arbeitsstand.md"];
+    for (const f of foreign) writeFileSync(join(dir, f), "mine");
+    const own = (list, sid) => list.filter((f) => f.includes(sid) && !foreign.includes(f));
+    assert.ok(own(readdirSync(dir), SID).length >= 3, "parts expected");
+    const others = own(readdirSync(dir), OTHER);
+
+    assert.equal(j.forgetSession(SID), true);
+    assert.deepEqual(own(readdirSync(dir), SID), []);
+    assert.deepEqual(own(readdirSync(dir), OTHER), others);
+    for (const f of foreign) assert.equal(readFileSync(join(dir, f), "utf8"), "mine", f);
+    assert.deepEqual(readdirSync(cpDir).sort(), [`${OTHER}.json`, `${OTHER}.saved.json`]);
+    assert.equal(j.status().ok, true);
+
+    // The agent was still being stopped and saved once more: the later pass
+    // takes it, not one that comes too early, and never a chat that is back.
+    writeFileSync(join(cpDir, `${SID}.json`), "{}");
+    j.sweepForgotten();
+    assert.ok(readdirSync(cpDir).includes(`${SID}.json`));
+    t += 61_000;
+    j.sweepForgotten();
+    assert.ok(!readdirSync(cpDir).includes(`${SID}.json`));
+    j.forgetSession(OTHER);
+    j.turnAccepted(OTHER, { state: "running", assistantId: "a-new", userMessageId: "u-new" });
+    t += 61_000;
+    j.sweepForgotten((sid) => sid === OTHER);
+    assert.deepEqual(own(readdirSync(dir), OTHER), [`Conduit-Journal-${OTHER}.md`]);
+    // Off: nothing to do, nothing thrown.
+    assert.equal(createJournal({ dir: null }).forgetSession(SID), true);
+  } finally { done(); }
+});
+
+test("a journal that cannot be removed is reported and removed later", { skip: !POSIX || process.getuid?.() === 0 }, () => {
+  const { d, done } = tmp();
+  const dir = join(d, "j");
+  try {
+    let t = 1_000_000;
+    const j = createJournal({ dir, now: () => t });
+    j.turnAccepted(SID, { state: "running", assistantId: "a-1", userMessageId: "u-1" });
+    chmodSync(dir, 0o500);
+    assert.equal(j.forgetSession(SID), false);
+    assert.match(j.status().lastError, /^journal_delete: E/);
+    t += 61_000;
+    j.sweepForgotten();
+    assert.equal(j.status().ok, false);
+    chmodSync(dir, 0o700);
+    j.sweepForgotten();
+    assert.deepEqual(readdirSync(dir), []);
+    assert.equal(j.status().ok, true);
+  } finally { try { chmodSync(dir, 0o700); } catch {} done(); }
+});
+
 test("journal location: off, configured, default", () => {
   assert.equal(journalDirFromEnv({ CONDUIT_JOURNAL: "0", CONDUIT_JOURNAL_DIR: "/x" }, "/d"), null);
   assert.equal(journalDirFromEnv({ CONDUIT_JOURNAL_DIR: " /x " }, "/d"), "/x");

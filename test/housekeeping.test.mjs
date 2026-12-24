@@ -65,8 +65,12 @@ test("chats past the retention go with their messages and audit; recent and busy
   chat("recent", 5, { messages: [["m4", 5]], audit: [["a2", 5]] });
   chat("busy", 60, { messages: [["m5", 60]] });
   assert.equal(enableSecureDelete(db), true);
-  const r = purgeExpiredHistory(db, { chatDays: 30, now: NOW, keep: new Set(["busy"]) });
+  const gone = [];
+  const onDeleted = (list) => gone.push(...list);
+  const r = purgeExpiredHistory(db, { chatDays: 30, now: NOW, keep: new Set(["busy"]), onDeleted });
   assert.deepEqual(r, { sessions: 1, audit: 0 });
+  assert.deepEqual(gone, ["old"], "exactly the removed chats are reported, for their files");
+  purgeExpiredHistory(db, { chatDays: 30, now: NOW, keep: new Set(["busy"]), onDeleted: () => assert.fail("nothing was removed") });
   assert.deepEqual(ids("sessions"), ["busy", "recent", "revived"]);
   assert.deepEqual(ids("messages"), ["m3", "m4", "m5"]);
   assert.deepEqual(ids("audit_log"), ["a2"]);
