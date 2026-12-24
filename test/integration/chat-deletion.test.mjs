@@ -234,7 +234,9 @@ test("retention removes the files of expired chats only, with the journal on or 
   for (const w of [on, off]) {
     await until(() => !w.chats().includes(OLD), "housekeeping", 90_000);
     await until(() => Object.keys(w.files(OLD)).length === 0, "the files to go", 5_000);
-    assert.ok(!w.overview().includes(OLD) && w.overview().includes(CURRENT));
+    // The overview is rewritten right after the files are gone.
+    await until(() => !w.overview().includes(OLD), "the overview to lose the chat", 5_000);
+    assert.ok(w.overview().includes(CURRENT));
   }
   await until(() => !warm.chats().includes(IDLE), "housekeeping", 90_000);
   await until(() => Object.keys(warm.files(IDLE)).length === 0, "the files to go", 5_000);
