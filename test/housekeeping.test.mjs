@@ -19,7 +19,7 @@ process.on("exit", () => {
 });
 
 process.env.DB_DIR = join(dir, "db");
-const { db } = await import("../src/db.mjs");
+const { db, deleteSession, queueJournalCleanup, listJournalCleanups, finishJournalCleanup } = await import("../src/db.mjs");
 closeDb = () => db.close();
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -75,6 +75,53 @@ test("chats past the retention go with their messages and audit; recent and busy
   assert.deepEqual(ids("messages"), ["m3", "m4", "m5"]);
   assert.deepEqual(ids("audit_log"), ["a2"]);
   db.prepare("DELETE FROM sessions").run();
+});
+
+const jobs = () => listJournalCleanups().map((j) => [j.sid, j.journalDirs]);
+const clearAll = () => { db.prepare("DELETE FROM sessions").run(); for (const [sid] of jobs()) finishJournalCleanup(sid); };
+
+test("only chats that were really removed are noted and reported", () => {
+  chat("stays", 40);
+  chat("goes", 40);
+  // A DELETE that has no effect.
+  db.exec("CREATE TEMP TRIGGER keep_it BEFORE DELETE ON sessions WHEN OLD.id = 'stays' BEGIN SELECT RAISE(IGNORE); END");
+  try {
+    const gone = [];
+    const r = purgeExpiredHistory(db, { chatDays: 30, now: NOW, onDelete: (id) => queueJournalCleanup(id, "/j"), onDeleted: (list) => gone.push(...list) });
+    assert.deepEqual(r, { sessions: 1, audit: 0 });
+    assert.deepEqual(gone, ["goes"]);
+    assert.deepEqual(jobs(), [["goes", ["/j"]]]);
+    assert.deepEqual(ids("sessions"), ["stays"]);
+    assert.equal(deleteSession("stays", "u@example.com", "/j").changes, 0);
+    assert.equal(deleteSession("stays", "someone@example.org", "/j").changes, 0);
+    assert.deepEqual(jobs(), [["goes", ["/j"]]]);
+  } finally { db.exec("DROP TRIGGER keep_it"); clearAll(); }
+});
+
+test("a chat and the note about its files are stored together or not at all", () => {
+  const onDelete = (id) => queueJournalCleanup(id, "/j");
+  const never = () => assert.fail("reported although nothing was removed");
+  chat("x1", 40);
+  chat("x2", 40);
+  // The second chat cannot be deleted: the first one and its note come back.
+  db.exec("CREATE TEMP TRIGGER fail_it BEFORE DELETE ON sessions WHEN OLD.id = 'x2' BEGIN SELECT RAISE(ABORT, 'no'); END");
+  try { assert.throws(() => purgeExpiredHistory(db, { chatDays: 30, now: NOW, onDelete, onDeleted: never }), /no/); }
+  finally { db.exec("DROP TRIGGER fail_it"); }
+  assert.deepEqual([ids("sessions"), jobs()], [["x1", "x2"], []]);
+  // The note cannot be stored: the chat stays.
+  db.exec("CREATE TEMP TRIGGER fail_note BEFORE INSERT ON journal_cleanup BEGIN SELECT RAISE(ABORT, 'full'); END");
+  try {
+    assert.throws(() => purgeExpiredHistory(db, { chatDays: 30, now: NOW, onDelete, onDeleted: never }), /full/);
+    assert.throws(() => deleteSession("x1", "u@example.com", "/j"), /full/);
+  } finally { db.exec("DROP TRIGGER fail_note"); }
+  assert.deepEqual([ids("sessions"), jobs()], [["x1", "x2"], []]);
+
+  assert.equal(deleteSession("x1", "u@example.com", "/j").changes, 1);
+  // Deleted again after a new chat used the id, with another folder by then.
+  chat("x1", 1);
+  assert.equal(deleteSession("x1", "u@example.com", "/k").changes, 1);
+  assert.deepEqual([ids("sessions"), jobs()], [["x2"], [["x1", ["/j", "/k"]]]]);
+  clearAll();
 });
 
 test("audit retention trims old steps but keeps the chats and running steps", () => {

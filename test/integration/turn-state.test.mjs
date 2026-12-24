@@ -833,8 +833,18 @@ test("deleting a chat removes its journal, also while a turn is running, and lea
   const [run] = runsOf("D1");
   writeFileSync(run.checkpoint, JSON.stringify({ next: "raw state" }));
 
-  // Another account's chat: refused, nothing removed.
+  // Another account's chat: refused, its files are untouched.
+  const checkpoints = join(dir, "db", "checkpoints");
+  const foreign = {
+    [join(journalDir, `Conduit-Journal-${FOREIGN_SID}.md`)]: "foreign journal",
+    [join(journalDir, `Conduit-Journal-${FOREIGN_SID}-Teil-1.md`)]: "foreign part",
+    [join(checkpoints, `${FOREIGN_SID}.json`)]: '{"next":"foreign raw"}',
+    [join(checkpoints, `${FOREIGN_SID}.saved.json`)]: '{"ts":1,"cp":{"next":"foreign saved"}}',
+  };
+  for (const [f, text] of Object.entries(foreign)) writeFileSync(f, text);
+  const foreignFiles = () => Object.fromEntries(Object.keys(foreign).map((f) => [f, existsSync(f) ? readFileSync(f, "utf8") : null]));
   assert.equal((await c.call("DELETE", `/api/sessions/${FOREIGN_SID}`)).head.status, 404);
+  assert.deepEqual(foreignFiles(), foreign);
   assert.equal(mine().length, 2);
 
   const o = await client({ sid: null });
@@ -851,6 +861,7 @@ test("deleting a chat removes its journal, also while a turn is running, and lea
   assert.deepEqual(mine(), [], "journal came back");
   assert.ok(!existsSync(run.checkpoint), "checkpoint left");
   assert.equal(readJournal(), before, "another chat's journal changed");
+  assert.deepEqual(foreignFiles(), foreign);
   await o.close();
   await stopBridge("SIGTERM");
   assert.deepEqual(mine(), [], "shutdown wrote the journal again");

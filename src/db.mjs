@@ -182,6 +182,23 @@ db.exec(`
   );
 `);
 
+// Deleted chats whose files (journal, checkpoints, overview) are not all gone
+// yet, and the agent processes that may still write some (chat-cleanup.mjs).
+// Without foreign keys on purpose: both outlive the chat. An older bridge
+// ignores the tables; the next newer one carries on with what is in them.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS journal_cleanup (
+    session_id   TEXT PRIMARY KEY,
+    requested_at INTEGER NOT NULL,
+    journal_dirs TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS agent_processes (
+    pid        INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL
+  );
+`);
+
 const Q = {
   upsertSessionGuarded: db.prepare(`
     INSERT INTO sessions (id, user_email, title, created_at, updated_at)
@@ -247,6 +264,16 @@ const Q = {
   kvGet: db.prepare(`SELECT value FROM bridge_kv WHERE key = ?`),
   kvSet: db.prepare(`INSERT INTO bridge_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`),
   deleteSession: db.prepare(`DELETE FROM sessions WHERE id = ? AND user_email = ?`),
+  cleanupGet: db.prepare(`SELECT journal_dirs FROM journal_cleanup WHERE session_id = ?`),
+  cleanupSet: db.prepare(`
+    INSERT INTO journal_cleanup (session_id, requested_at, journal_dirs) VALUES (?, ?, ?)
+    ON CONFLICT(session_id) DO UPDATE SET requested_at = excluded.requested_at, journal_dirs = excluded.journal_dirs
+  `),
+  cleanupList: db.prepare(`SELECT session_id, requested_at, journal_dirs FROM journal_cleanup ORDER BY requested_at`),
+  cleanupDone: db.prepare(`DELETE FROM journal_cleanup WHERE session_id = ?`),
+  agentAdd: db.prepare(`INSERT OR REPLACE INTO agent_processes (pid, session_id, started_at) VALUES (?, ?, ?)`),
+  agentGone: db.prepare(`DELETE FROM agent_processes WHERE pid = ?`),
+  agentList: db.prepare(`SELECT pid, started_at FROM agent_processes WHERE ?1 IS NULL OR session_id = ?1`),
   insertMessage: db.prepare(`INSERT INTO messages (id, session_id, role, content, ts) VALUES (?, ?, ?, ?, ?)`),
   insertAssistant: db.prepare(`INSERT INTO messages (id, session_id, role, content, ts, reply_to, model, turn_status, engine) VALUES (?, ?, 'assistant', '', ?, ?, ?, ?, ?)`),
   // A clean 'ok' may only replace a non-terminal state. Late writers exist (a
@@ -576,8 +603,58 @@ export function sessionOwner(sid) {
   return row ? row.user_email : null;
 }
 
-export function deleteSession(sid, email) {
-  return Q.deleteSession.run(sid, email);
+/**
+ * Delete a chat and, in the same transaction, note that its files have to go
+ * too. Either both are stored or neither is.
+ */
+export function deleteSession(sid, email, journalDir = null) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const r = Q.deleteSession.run(sid, email);
+    if (r.changes) queueJournalCleanup(sid, journalDir);
+    db.exec("COMMIT");
+    return r;
+  } catch (e) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw e;
+  }
+}
+
+/**
+ * Note that the files of chat `sid` have to go. Call it inside the transaction
+ * that deletes the chat. `journalDir` is where its journal is now; the folder
+ * is stored because the setting may change before the job is done.
+ */
+export function queueJournalCleanup(sid, journalDir = null) {
+  const dirs = new Set(parseDirs(Q.cleanupGet.get(sid)?.journal_dirs));
+  if (journalDir) dirs.add(journalDir);
+  Q.cleanupSet.run(sid, Date.now(), JSON.stringify([...dirs]));
+}
+
+function parseDirs(text) {
+  try { return JSON.parse(text).filter((d) => typeof d === "string" && d); } catch { return []; }
+}
+
+/** Open jobs, oldest first. */
+export function listJournalCleanups() {
+  return Q.cleanupList.all().map((r) => ({ sid: r.session_id, requestedAt: r.requested_at, journalDirs: parseDirs(r.journal_dirs) }));
+}
+
+export function finishJournalCleanup(sid) {
+  Q.cleanupDone.run(sid);
+}
+
+export function recordAgentProcess(sid, pid, startedAt) {
+  Q.agentAdd.run(pid, sid, startedAt);
+}
+
+export function forgetAgentProcess(pid) {
+  Q.agentGone.run(pid);
+}
+
+/** Recorded agent processes of one chat, or of all. */
+export function agentProcesses(sid = null) {
+  return Q.agentList.all(sid).map((r) => ({ pid: r.pid, startedAt: r.started_at }));
 }
 
 export function listMessages(sid, email) {

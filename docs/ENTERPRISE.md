@@ -53,8 +53,9 @@ Since 3.1.2 the bridge keeps the chat database, attachments and logs owner-only 
 | Data | Path | Content | Kept |
 |---|---|---|---|
 | Chat history | `~/.conduit/bridge/db.sqlite` (+ `-wal`, `-shm`) | Chats (account e-mail, title, working directory, engine, model, token and cost counters, CLI session ids), full prompt and answer text, the audit trail of tool steps (input up to 4,000 and output up to 6,000 characters), paired devices | Until the user deletes the chat, or `CONDUIT_RETENTION_DAYS` |
-| Journal | `<DB_DIR>/journal/` or `CONDUIT_JOURNAL_DIR` | One Markdown file per chat (`Conduit-Journal-<chat id>.md`, continued in `-Teil-<n>.md` parts): task states, ids, times, tool names and filtered work states written by the agent; `00-Conduit-Uebersicht.md` lists the latest task of each chat | With the chat: removed when the user deletes the chat or `CONDUIT_RETENTION_DAYS` removes it. Journals of chats deleted with an older version stay until removed by hand |
+| Journal | `<DB_DIR>/journal/` or `CONDUIT_JOURNAL_DIR` | One Markdown file per chat (`Conduit-Journal-<chat id>.md`, continued in `-Teil-<n>.md` parts): task states, ids, times, tool names and filtered work states written by the agent; `00-Conduit-Uebersicht.md` lists the latest task of each chat | With the chat: removed when the user deletes the chat or `CONDUIT_RETENTION_DAYS` removes it, also with `CONDUIT_JOURNAL=0`. Journals of chats deleted with an older version stay until removed by hand |
 | Agent checkpoints | `<DB_DIR>/checkpoints/` | The agent's last saved work state per chat, as written and filtered | With the chat, like the journal |
+| Open file removals | `journal_cleanup` and `agent_processes` in the chat database | Ids of deleted chats whose files are not all gone yet, with the time and the journal folder; process ids of running agents with their chat id | Until the files are gone and the chat's agents have ended |
 | Bridge identity | `~/.conduit/bridge/identity.key` | X25519 private key, mode 0600 | Until removed; replacing it means pairing all devices again |
 | Configuration | `~/.conduit/bridge/.env.local` | Ports, paths, tunnel host name, account e-mail, settings from this document | Until removed |
 | Tunnel token | `~/.conduit/.cloudflared-token` | Cloudflare connector token, readable only by the user | Until removed |
@@ -221,7 +222,7 @@ Updates never start while a turn is running.
 | `CONDUIT_SERVICE_LOG_MAX_BYTES`, `CONDUIT_SERVICE_LOG_FILES` | Rotate every `*.log` file in the service log directory above this size, keeping this many old copies | `0`: off, 3 |
 | `CONDUIT_SERVICE_LOG_DIR` | Service log directory | `<DB_DIR>/../logs`, which is `~/.conduit/logs` for an installed bridge |
 
-Retention runs one minute after start and then hourly. Chats with a running or queued turn are skipped until the next run. Service logs are rotated by copying and then truncating the file in place, because launchd keeps it open; lines written in that instant can be lost. On Linux the services log to the user journal; set its limits in `journald.conf`. The Windows tasks write no service logs.
+Retention runs one minute after start and then hourly. Chats with a running or queued turn are skipped until the next run. Deleting a chat, by hand or by retention, notes the removal of its files in the same database transaction. The bridge repeats it, also after a restart, until the files are gone, the overview is rewritten and the chat's agents have ended; meanwhile `/api/status` reports files it cannot remove, and a new chat with the same id runs without a journal. Service logs are rotated by copying and then truncating the file in place, because launchd keeps it open; lines written in that instant can be lost. On Linux the services log to the user journal; set its limits in `journald.conf`. The Windows tasks write no service logs.
 
 ## Uninstall
 
@@ -275,7 +276,7 @@ Paths set in `.env.local` (`DB_DIR`, `LOG_DIR`, `PASTE_DIR`, `CONDUIT_MODELS_DIR
 | `CONDUIT_MAX_TURN_MS` | Hard limit per turn | `0`: none |
 | `CONDUIT_ORPHAN_GRACE_MS` | Optional safety limit: stop a running turn once no app has been connected to the bridge (any chat) for this long; values below 60000 are raised to 60000 (recorded as an error, never as finished) | 0 (off) |
 | `CONDUIT_JOURNAL_DIR` | Folder for the automatic Markdown journal, one file per chat, removed with the chat (created 0700 if missing; an existing folder keeps its mode; files 0600) | `<DB_DIR>/journal` |
-| `CONDUIT_JOURNAL` | `0` turns the journal and agent checkpoints off | on |
+| `CONDUIT_JOURNAL` | `0` turns the journal and agent checkpoints off; files from before stay until their chat is deleted | on |
 | `CONDUIT_AUDIT_INPUT_CAP`, `CONDUIT_AUDIT_OUTPUT_CAP` | Stored characters per tool step | 4000, 6000 |
 | `DB_DIR`, `LOG_DIR`, `PASTE_DIR` | Database, log and attachment directories | `~/Library/conduit-bridge` (installer: `~/.conduit/bridge`), `~/Library/Logs/conduit-bridge`, `~/Library/conduit-bridge/pastes` |
 | `CONDUIT_IDENTITY_PATH` | Bridge private key | `<DB_DIR>/identity.key` |

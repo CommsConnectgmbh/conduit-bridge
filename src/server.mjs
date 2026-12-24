@@ -24,8 +24,11 @@ import {
   userMessageExists, assistantAfter, setMessageStatus, listSessionAudit, getAuditStep,
   searchHistory, closeStaleTurns, auditForAssistant, closeRunningAuditFor,
   listTasks, listLatestTasks,
+  queueJournalCleanup, listJournalCleanups, finishJournalCleanup,
+  recordAgentProcess, forgetAgentProcess, agentProcesses,
 } from "./db.mjs";
 import { createJournal, journalDirFromEnv, blockedOf } from "./journal.mjs";
+import { createChatCleanup } from "./chat-cleanup.mjs";
 import { normaliseOrphanGrace, orphanDecision, ORPHAN_GRACE_MAX_MS } from "./orphan-guard.mjs";
 import {
   addE2eDevice, getE2eDevice, getE2eDeviceById, listE2eDevices, revokeE2eDevice, touchE2eDevice,
@@ -443,8 +446,13 @@ const runtime = new Map();
 // checkpoints (see journal.mjs). The raw checkpoint files agents write stay in
 // a private folder next to the database; only the filtered copy reaches the
 // journal folder, which may be a shared one (CONDUIT_JOURNAL_DIR).
+const JOURNAL_DEFAULT_DIR = join(process.env.DB_DIR || join(homedir(), "Library/conduit-bridge"), "journal");
+// The configured folder even with CONDUIT_JOURNAL=0: that stops writing, but
+// journals from before still go when their chat is deleted.
+const JOURNAL_FOLDER = journalDirFromEnv({ ...process.env, CONDUIT_JOURNAL: "" }, JOURNAL_DEFAULT_DIR);
 const journal = createJournal({
-  dir: journalDirFromEnv(process.env, join(process.env.DB_DIR || join(homedir(), "Library/conduit-bridge"), "journal")),
+  dir: journalDirFromEnv(process.env, JOURNAL_DEFAULT_DIR),
+  cleanDir: JOURNAL_FOLDER,
   checkpointDir: join(process.env.DB_DIR || join(homedir(), "Library/conduit-bridge"), "checkpoints"),
   log,
 });
@@ -453,11 +461,12 @@ const journal = createJournal({
 // moment after anything changed, so a burst of turn events writes it once.
 let overviewTimer = null;
 function writeOverviewNow() {
+  if (!journal.enabled) return true; // nothing of ours to bring up to date
   try {
-    journal.writeOverview(listLatestTasks().map((r) => ({
+    return journal.writeOverview(listLatestTasks().map((r) => ({
       sid: r.session_id, taskId: r.id, state: r.turn_status, ts: r.ts, engine: r.engine, model: r.model,
     })));
-  } catch (e) { log("warn", "overview_failed", { err: String(e?.message || e).slice(0, 120) }); }
+  } catch (e) { log("warn", "overview_failed", { err: String(e?.message || e).slice(0, 120) }); return false; }
 }
 function scheduleOverview(delayMs = 1500) {
   if (!journal.enabled || overviewTimer) return;
@@ -471,6 +480,12 @@ function flushOverview() {
   overviewTimer = null;
   writeOverviewNow();
 }
+
+// Files of deleted chats, and which agents may still write some.
+const chatCleanup = createChatCleanup({
+  store: { listJournalCleanups, finishJournalCleanup, recordAgentProcess, forgetAgentProcess, agentProcesses },
+  journal, writeOverview: writeOverviewNow, log,
+});
 
 // Local speech (speech-service.mjs). Holds nothing until a model is used.
 const speech = createSpeechService({ log });
@@ -486,6 +501,7 @@ const warmPool = USE_WARM
       env: process.env, envFor: (sid) => agentEnvFor(sid), systemPromptFor: (sid) => agentContextFor(sid), log, isUuid,
       maxWarm: WARM_MAX, idleMs: WARM_IDLE_MS, stallMs: CHILD_STALL_MS, startupMs: CHILD_STARTUP_MS,
       firstReplyMs: CHILD_FIRST_REPLY_MS,
+      onSpawn: chatCleanup.trackAgent,
     })
   : null;
 
@@ -503,6 +519,41 @@ setInterval(() => {
     }
   }
 }, 5 * 60_000).unref();
+
+/** The chat was deleted (by the user or by retention): end everything that
+ *  still runs for it. */
+function dropRuntime(sid) {
+  const rt = runtime.get(sid);
+  if (rt?.inflight && !rt.inflight.done) {
+    // Mark BEFORE stopping the warm proc. warmPool.stop() surfaces as
+    // onError, and the warm path's error handler retries an unstarted turn
+    // through the one-shot spawn — which would resurrect the prompt of a
+    // session the user just deleted and run it with bypassPermissions.
+    rt.inflight.stopRequested = true;
+    rt.inflight.done = true;
+  }
+  if (rt?.promptQueue?.length) rt.promptQueue = [];
+  // Sockets keep the runtime object in their closure. Without closing them,
+  // the next prompt on an already-open socket calls ensureSession() and
+  // quietly RECREATES the session that was just deleted, running on a
+  // runtime object no longer reachable from the map.
+  if (rt) {
+    // Also keeps a turn that is still being stopped out of the journal.
+    rt.deleted = true;
+    for (const sub of [...(rt.subscribers || [])]) {
+      try { sub.send(JSON.stringify({ type: "error", message: "This chat was deleted." })); } catch {}
+      try { sub.close(); } catch {}
+    }
+    rt.subscribers?.clear?.();
+  }
+  // Escalating kill, like every other path: a claude wedged in a tool call
+  // ignores SIGTERM, and after runtime.delete() below nothing would ever
+  // come back to it — an orphaned process with bypassPermissions and no
+  // owning session.
+  rt?.inflight?.proc?.stop("session_delete");
+  if (warmPool) warmPool.stop(sid);
+  runtime.delete(sid);
+}
 
 /** fn, called at most once. */
 function once(fn) { let done = false; return () => { if (!done) { done = true; fn(); } }; }
@@ -1499,48 +1550,14 @@ async function handleApi(req, res, u, auth) {
       });
     }
     if (!isMessages && req.method === "DELETE") {
-      const r = deleteSession(sid, email);
+      const r = deleteSession(sid, email, JOURNAL_FOLDER);
       // deleteSession is email-scoped in SQL, so changes === 0 means the session
       // either doesn't exist or belongs to someone else. Tearing down the runtime
       // anyway would let any authenticated caller SIGTERM a foreign session's
       // live child and wipe its reconnect state.
       if (!r.changes) return json(res, 404, { ok: false, error: "not found" });
-      if (journal.enabled) {
-        // The journal and the agent's checkpoints are about this chat only, so
-        // they go with it. rt.deleted below keeps a turn that is still being
-        // stopped from writing them again.
-        journal.forgetSession(sid);
-        scheduleOverview();
-      }
-      const rt = runtime.get(sid);
-      if (rt?.inflight && !rt.inflight.done) {
-        // Mark BEFORE stopping the warm proc. warmPool.stop() surfaces as
-        // onError, and the warm path's error handler retries an unstarted turn
-        // through the one-shot spawn — which would resurrect the prompt of a
-        // session the user just deleted and run it with bypassPermissions.
-        rt.inflight.stopRequested = true;
-        rt.inflight.done = true;
-      }
-      if (rt?.promptQueue?.length) rt.promptQueue = [];
-      // Sockets keep the runtime object in their closure. Without closing them,
-      // the next prompt on an already-open socket calls ensureSession() and
-      // quietly RECREATES the session that was just deleted, running on a
-      // runtime object no longer reachable from the map.
-      if (rt) {
-        rt.deleted = true;
-        for (const sub of [...(rt.subscribers || [])]) {
-          try { sub.send(JSON.stringify({ type: "error", message: "This chat was deleted." })); } catch {}
-          try { sub.close(); } catch {}
-        }
-        rt.subscribers?.clear?.();
-      }
-      // Escalating kill, like every other path: a claude wedged in a tool call
-      // ignores SIGTERM, and after runtime.delete() below nothing would ever
-      // come back to it — an orphaned process with bypassPermissions and no
-      // owning session.
-      rt?.inflight?.proc?.stop("session_delete");
-      if (warmPool) warmPool.stop(sid);
-      runtime.delete(sid);
+      dropRuntime(sid);
+      chatCleanup.chatsDeleted();
       return json(res, 200, { ok: true, deleted: r.changes });
     }
     if (!isMessages && req.method === "PATCH") {
@@ -2530,6 +2547,7 @@ function startChildTransport(engine, { cwd, args, hooks, sid = null }) {
     cwd, env: { ...process.env, ...(sid ? agentEnvFor(sid) : {}), FORCE_COLOR: "0" },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  if (sid) chatCleanup.trackAgent(sid, child);
   // See the Alexa path: decode across chunk boundaries, not per chunk.
   const decoder = new StringDecoder("utf8");
   let buf = "";
@@ -3531,21 +3549,19 @@ function maybeSelfUpdate() {
 
 // Retention and service log rotation, hourly and once shortly after boot.
 // Sessions with a running or queued turn are skipped this round.
-const sessionExists = historyDb.prepare("SELECT 1 FROM sessions WHERE id = ?");
 function runHousekeeping() {
   const keep = new Set();
   for (const [sid, r] of runtime) {
     if ((r.inflight && !r.inflight.done) || r.promptQueue?.length) keep.add(sid);
   }
   try {
-    const purged = purgeExpiredHistory(historyDb, { chatDays: HOUSEKEEPING.chatDays, auditDays: HOUSEKEEPING.auditDays, keep, onDeleted: (ids) => {
-      if (!journal.enabled) return;
-      for (const sid of ids) journal.forgetSession(sid);
-      scheduleOverview();
-    } });
+    const purged = purgeExpiredHistory(historyDb, { chatDays: HOUSEKEEPING.chatDays, auditDays: HOUSEKEEPING.auditDays, keep,
+      onDelete: (sid) => queueJournalCleanup(sid, JOURNAL_FOLDER),
+      onDeleted: (ids) => { for (const sid of ids) dropRuntime(sid); chatCleanup.chatsDeleted(); },
+    });
     if (purged.sessions || purged.audit) log("info", "retention_purged", purged);
   } catch (e) { log("error", "retention_failed", { err: String(e?.message || e) }); }
-  try { journal.sweepForgotten((sid) => !!sessionExists.get(sid)); } catch (e) { log("warn", "journal_sweep_failed", { err: String(e?.message || e).slice(0, 120) }); }
+  chatCleanup.run();
   try { todos?.purge(); } catch (e) { log("error", "todos_purge_failed", { err: String(e?.message || e).slice(0, 120) }); }
   try {
     const n = gcPasteDir();
@@ -3604,6 +3620,8 @@ function closeRuntimeTurns(kind) {
 
 function shutdown(sig) {
   try { closeRuntimeTurns("bridge_shutdown"); } catch {}
+  // What is not done now stays noted for the next start.
+  try { chatCleanup.run(); } catch {}
   try { flushOverview(); } catch {}
   try { alexaSpeaker?.close(); } catch {}
   try { speech.close(); } catch {}
@@ -3845,6 +3863,9 @@ server.listen(PORT, HOST, () => {
   try { phase4?.start(); } catch (e) { log("error", "automations_start_failed", { err: String(e?.message || e).slice(0, 200) }); }
   try { claudeLogin?.start(); } catch (e) { log("error", "claude_login_start_failed", { err: String(e?.message || e).slice(0, 200) }); }
   log("info", "bridge_listening", { host: HOST, port: PORT, version: BRIDGE_VERSION, claude: CLAUDE_BIN, cwd: CWD, warm: USE_WARM, db: process.env.DB_DIR || "~/Library/conduit-bridge" });
+  // Before anything reads or writes a journal: chats deleted earlier whose
+  // files are still there.
+  chatCleanup.start();
   try { closeTurnsLeftByPreviousProcess(); } catch (e) { log("error", "turn_sweep_failed", { err: String(e?.message || e).slice(0, 120) }); }
   // The overview reflects the state after the sweep.
   scheduleOverview(5_000);

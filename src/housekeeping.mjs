@@ -62,12 +62,14 @@ export function readHousekeepingPolicy(env = process.env, { serviceLogDirDefault
  * `keep`: Session-Ids mit laufendem oder wartendem Turn. Die bleiben, auch wenn
  * sie zu alt sind; der nächste Durchlauf erwischt sie.
  *
- * `onDeleted(ids)`: nach dem COMMIT, nur wenn Chats entfernt wurden. Damit geht
- * auch, was außerhalb der Datenbank zu ihnen liegt (Journal, Arbeitsstände).
+ * `onDelete(id)`: in derselben Transaktion, je tatsächlich entferntem Chat. Hier
+ * wird vorgemerkt, was außerhalb der Datenbank zu ihm liegt (Journal,
+ * Arbeitsstände); wirft es, bleibt alles stehen.
+ * `onDeleted(ids)`: nach dem COMMIT, nur wenn Chats entfernt wurden.
  *
  * Gibt zurück, wie viele Chats und Audit-Zeilen entfernt wurden.
  */
-export function purgeExpiredHistory(db, { chatDays = 0, auditDays = 0, now = Date.now(), keep = new Set(), onDeleted = null } = {}) {
+export function purgeExpiredHistory(db, { chatDays = 0, auditDays = 0, now = Date.now(), keep = new Set(), onDelete = null, onDeleted = null } = {}) {
   const out = { sessions: 0, audit: 0 };
   const deleted = [];
   if (!(chatDays > 0) && !(auditDays > 0)) return out;
@@ -83,7 +85,9 @@ export function purgeExpiredHistory(db, { chatDays = 0, auditDays = 0, now = Dat
       const del = db.prepare("DELETE FROM sessions WHERE id = ?");
       for (const r of rows) {
         if (keep.has(r.id)) continue;
-        out.sessions += Number(del.run(r.id).changes) || 0;
+        if (!del.run(r.id).changes) continue;
+        onDelete?.(r.id);
+        out.sessions++;
         deleted.push(r.id);
       }
     }

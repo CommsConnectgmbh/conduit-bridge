@@ -1,7 +1,7 @@
 // The automatic journal on its own: size limit, failures, checkpoint filter.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, chmodSync, utimesSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, chmodSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createJournal, sanitizeCheckpoint, cleanCheckpointText, journalDirFromEnv } from "../src/journal.mjs";
@@ -174,77 +174,144 @@ test("checkpoints: read when changed, journaled once, survive a restart, never t
     assert.match(readFileSync(env.CONDUIT_JOURNAL_FILE, "utf8"), /Letzter gespeicherter Arbeitsstand: .* \(aus dieser Aufgabe\) · nächster Schritt laut Agent: step 2/);
     // Only the filtered journal is in the journal folder.
     assert.deepEqual(readdirSync(dir), [`Conduit-Journal-${SID}.md`]);
-    // Deleting the chat removes the raw and saved checkpoint, not the journal.
-    j2.forgetCheckpoints(SID);
-    assert.deepEqual(readdirSync(cpDir), []);
+    // Deleting the chat removes the raw and saved checkpoint with the journal.
+    j2.forgetSessions([SID]);
+    assert.deepEqual([readdirSync(cpDir), readdirSync(dir)], [[], []]);
     assert.equal(j2.lastCheckpoint(SID), null);
-    assert.deepEqual(readdirSync(dir), [`Conduit-Journal-${SID}.md`]);
   } finally { done(); }
 });
 
-test("a deleted chat takes its journal, all parts and checkpoints along; nothing else goes", () => {
+const OTHER = SID.replace("abcdabcd", "abcdabce");
+const NOT_ROOT = { skip: !POSIX || process.getuid?.() === 0 };
+const overviewRow = (sid) => ({ sid, taskId: "a-1", state: "ok", ts: 1 });
+/** A journal with parts, a raw and a saved checkpoint and an overview for each sid. */
+function filled(d, sids) {
+  const dir = join(d, "shared");
+  const cpDir = join(d, "cp");
+  const j = createJournal({ dir, checkpointDir: cpDir, maxFileBytes: 2000 });
+  for (const sid of sids) {
+    writeFileSync(j.agentEnv(sid).CONDUIT_CHECKPOINT_FILE, JSON.stringify({ next: `step of ${sid}` }));
+    assert.ok(j.ingestCheckpoint(sid));
+    for (let i = 0; i < 40; i++) j.turnAccepted(sid, { state: "running", assistantId: `a-${i}`, userMessageId: `u-${i}` });
+  }
+  assert.ok(j.writeOverview(sids.map(overviewRow)));
+  return { j, dir, cpDir };
+}
+const snapshot = (folder, sid) => Object.fromEntries(readdirSync(folder).filter((f) => f.includes(sid)).sort().map((f) => [f, readFileSync(join(folder, f), "utf8")]));
+
+test("deleted chats take their journals, all parts and checkpoints along; nothing else goes", () => {
   const { d, done } = tmp();
   try {
-    const dir = join(d, "shared");
-    const cpDir = join(d, "cp");
-    const OTHER = SID.replace("abcdabcd", "abcdabce");
-    let t = 1_000_000;
-    const j = createJournal({ dir, checkpointDir: cpDir, maxFileBytes: 2000, now: () => t });
-    for (const sid of [SID, OTHER]) {
-      writeFileSync(j.agentEnv(sid).CONDUIT_CHECKPOINT_FILE, JSON.stringify({ next: "step 2" }));
-      assert.ok(j.ingestCheckpoint(sid));
-      for (let i = 0; i < 40; i++) j.turnAccepted(sid, { state: "running", assistantId: `a-${i}`, userMessageId: `u-${i}` });
-    }
+    const THIRD = SID.replace("abcdabcd", "abcdabcf");
+    const { j, dir, cpDir } = filled(d, [SID, OTHER, THIRD]);
     // Not the bridge's own names, in a folder people share.
     const foreign = [`Conduit-Journal-${SID}-Teil-1.md.bak`, `Conduit-Journal-${SID}-notes.md`, `Conduit-Journal-${SID}0.md`, "Conduit-Arbeitsstand.md"];
     for (const f of foreign) writeFileSync(join(dir, f), "mine");
-    const own = (list, sid) => list.filter((f) => f.includes(sid) && !foreign.includes(f));
-    assert.ok(own(readdirSync(dir), SID).length >= 3, "parts expected");
-    const others = own(readdirSync(dir), OTHER);
+    writeFileSync(join(cpDir, `.${SID}.saved.1.ab.tmp`), "half");
+    writeFileSync(join(cpDir, `${SID}.json.tmp`), "written by the agent");
+    writeFileSync(join(dir, ".00-Conduit-Uebersicht.md.1.0a1b.tmp"), "half");
+    assert.ok(Object.keys(snapshot(dir, SID)).length >= 3 + 2, "parts expected");
+    const others = [snapshot(dir, OTHER), snapshot(cpDir, OTHER)];
 
-    assert.equal(j.forgetSession(SID), true);
-    assert.deepEqual(own(readdirSync(dir), SID), []);
-    assert.deepEqual(own(readdirSync(dir), OTHER), others);
+    assert.deepEqual([...j.forgetSessions([SID, THIRD])], [SID, THIRD]);
+    assert.deepEqual(Object.keys(snapshot(dir, SID)).sort(), foreign.slice(0, 3).sort());
+    assert.deepEqual(snapshot(dir, THIRD), {});
     for (const f of foreign) assert.equal(readFileSync(join(dir, f), "utf8"), "mine", f);
+    assert.ok(!readdirSync(dir).some((f) => f.endsWith(".tmp")), "half-written overview left");
+    assert.deepEqual([snapshot(dir, OTHER), snapshot(cpDir, OTHER)], others);
     assert.deepEqual(readdirSync(cpDir).sort(), [`${OTHER}.json`, `${OTHER}.saved.json`]);
     assert.equal(j.status().ok, true);
-
-    // The agent was still being stopped and saved once more: the later pass
-    // takes it, not one that comes too early, and never a chat that is back.
-    writeFileSync(join(cpDir, `${SID}.json`), "{}");
-    j.sweepForgotten();
-    assert.ok(readdirSync(cpDir).includes(`${SID}.json`));
-    t += 61_000;
-    j.sweepForgotten();
-    assert.ok(!readdirSync(cpDir).includes(`${SID}.json`));
-    j.forgetSession(OTHER);
-    j.turnAccepted(OTHER, { state: "running", assistantId: "a-new", userMessageId: "u-new" });
-    t += 61_000;
-    j.sweepForgotten((sid) => sid === OTHER);
-    assert.deepEqual(own(readdirSync(dir), OTHER), [`Conduit-Journal-${OTHER}.md`]);
-    // Off: nothing to do, nothing thrown.
-    assert.equal(createJournal({ dir: null }).forgetSession(SID), true);
   } finally { done(); }
 });
 
-test("a journal that cannot be removed is reported and removed later", { skip: !POSIX || process.getuid?.() === 0 }, () => {
+test("until its files are gone for good, a chat id is neither read nor written", () => {
   const { d, done } = tmp();
-  const dir = join(d, "j");
   try {
-    let t = 1_000_000;
-    const j = createJournal({ dir, now: () => t });
-    j.turnAccepted(SID, { state: "running", assistantId: "a-1", userMessageId: "u-1" });
+    const { j, dir, cpDir } = filled(d, [SID, OTHER]);
+    j.forgetSessions([SID]);
+    // Saved by the old agent after the first removal.
+    writeFileSync(join(cpDir, `${SID}.json`), JSON.stringify({ next: "old" }));
+    writeFileSync(join(cpDir, `${SID}.saved.json`), JSON.stringify({ ts: 1, cp: { next: "old" } }));
+    assert.equal(j.ingestCheckpoint(SID), null);
+    assert.equal(j.lastCheckpoint(SID), null);
+    assert.equal(j.agentContext(SID), null);
+    assert.deepEqual(j.agentEnv(SID), {});
+    assert.equal(j.turnAccepted(SID, { state: "running", assistantId: "a-new", userMessageId: "u-new" }), false);
+    assert.equal(j.turnFinished(SID, { state: "ok", assistantId: "a-new" }), false);
+    assert.deepEqual(snapshot(dir, SID), {});
+    assert.ok(j.agentContext(OTHER), "another chat is not affected");
+
+    assert.ok(j.forgetSessions([SID]).has(SID));
+    j.release(SID);
+    assert.deepEqual(snapshot(cpDir, SID), {});
+    assert.equal(j.lastCheckpoint(SID), null);
+    assert.doesNotMatch(j.agentContext(SID), /Last saved checkpoint/);
+    assert.equal(j.turnAccepted(SID, { state: "running", assistantId: "a-new", userMessageId: "u-new" }), true);
+    assert.match(readFileSync(j.fileFor(SID), "utf8"), /a-new/);
+  } finally { done(); }
+});
+
+test("switched off: files from before still go, also out of the overview, and nothing is written", () => {
+  const { d, done } = tmp();
+  try {
+    const { dir, cpDir } = filled(d, [SID, OTHER]);
+    const others = [snapshot(dir, OTHER), snapshot(cpDir, OTHER)];
+    const overview = join(dir, "00-Conduit-Uebersicht.md");
+    const before = readFileSync(overview, "utf8");
+    const off = createJournal({ dir: null, cleanDir: dir, checkpointDir: cpDir });
+    assert.ok(off.forgetSessions([SID]).has(SID));
+    const after = readFileSync(overview, "utf8");
+    assert.ok(before.includes(`step of ${SID}`) && !after.includes(SID));
+    // Exactly the four lines of that entry are gone.
+    const lines = before.split("\n");
+    lines.splice(lines.findIndex((l) => l.startsWith("- ") && l.includes(SID)), 4);
+    assert.equal(after, lines.join("\n"));
+    delete others[0]["00-Conduit-Uebersicht.md"];
+    assert.deepEqual([snapshot(dir, SID), snapshot(cpDir, SID)], [{}, {}]);
+    assert.deepEqual([snapshot(dir, OTHER), snapshot(cpDir, OTHER)], others);
+    assert.equal(off.status().ok, null);
+    // Nothing there at all.
+    assert.ok(createJournal({ dir: null, cleanDir: join(d, "none"), checkpointDir: join(d, "none") }).forgetSessions([SID]).has(SID));
+    assert.ok(!existsSync(join(d, "none")));
+  } finally { done(); }
+});
+
+test("a journal folder used earlier is cleaned too", () => {
+  const { d, done } = tmp();
+  try {
+    const { dir, cpDir } = filled(d, [SID, OTHER]);
+    const j = createJournal({ dir: join(d, "new"), checkpointDir: cpDir });
+    assert.ok(j.forgetSessions([SID], [dir]).has(SID));
+    assert.ok(!readdirSync(dir).some((f) => f.includes(SID)));
+    const overview = readFileSync(join(dir, "00-Conduit-Uebersicht.md"), "utf8");
+    assert.ok(!overview.includes(SID) && overview.includes(OTHER));
+  } finally { done(); }
+});
+
+test("only a missing folder counts as gone: no access is reported and leaves the job open", NOT_ROOT, () => {
+  const { d, done } = tmp();
+  const parent = join(d, "parent");
+  try {
+    mkdirSync(parent);
+    const { j, dir, cpDir } = filled(parent, [SID]);
+    // Files that cannot be removed.
     chmodSync(dir, 0o500);
-    assert.equal(j.forgetSession(SID), false);
+    assert.ok(!j.forgetSessions([SID]).has(SID));
     assert.match(j.status().lastError, /^journal_delete: E/);
-    t += 61_000;
-    j.sweepForgotten();
-    assert.equal(j.status().ok, false);
     chmodSync(dir, 0o700);
-    j.sweepForgotten();
-    assert.deepEqual(readdirSync(dir), []);
-    assert.equal(j.status().ok, true);
-  } finally { try { chmodSync(dir, 0o700); } catch {} done(); }
+    // A parent that cannot be entered: existsSync() says false for what is inside.
+    chmodSync(parent, 0o000);
+    assert.equal(existsSync(dir), false);
+    assert.ok(!j.forgetSessions([SID]).has(SID), "an unreadable parent was taken for a missing folder");
+    assert.deepEqual(j.status().errors.map((e) => `${e.what}: ${e.err}`).sort(), ["checkpoint_delete: EACCES", "journal_delete: EACCES"]);
+    const off = createJournal({ dir: null, cleanDir: dir, checkpointDir: cpDir });
+    assert.ok(!off.forgetSessions([SID]).has(SID));
+    assert.equal(off.status().ok, false, "reported although the journal is off");
+    chmodSync(parent, 0o700);
+    assert.ok(Object.keys(snapshot(dir, SID)).length > 0, "files expected to be still there");
+    assert.ok(j.forgetSessions([SID]).has(SID));
+    assert.deepEqual([snapshot(cpDir, SID), j.status().ok], [{}, true]);
+  } finally { try { chmodSync(parent, 0o700); chmodSync(join(parent, "shared"), 0o700); } catch {} done(); }
 });
 
 test("journal location: off, configured, default", () => {
@@ -328,7 +395,7 @@ test("a crash in the middle of a save leaves the previous saved checkpoint reada
     writeFileSync(join(cpDir, `.${SID}.saved.999.deadbeef.tmp`), '{"ts":1,"cp":{"ne');
     const j2 = createJournal({ dir: join(d, "journal"), checkpointDir: cpDir });
     assert.equal(j2.lastCheckpoint(SID).cp.next, "kept");
-    j2.forgetCheckpoints(SID);
+    j2.forgetSessions([SID]);
     assert.deepEqual(readdirSync(cpDir), []);
   } finally { done(); }
 });

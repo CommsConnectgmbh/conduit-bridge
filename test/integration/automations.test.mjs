@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import net from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import WebSocket from "ws";
 import { generateKeyPair } from "../../src/e2e-noise.mjs";
 import { connect, KIND, SUBPROTOCOL } from "../../src/e2e.mjs";
@@ -150,7 +151,7 @@ before(async () => {
   collectPidFile = join(dir, "collect.pid");
   const fake = join(dir, "fake-claude.mjs");
   writeFileSync(fake, `#!${process.execPath}
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 if (process.argv[2] === "auth") { process.stdout.write(JSON.stringify({ loggedIn: true }) + "\\n"); process.exit(0); }
 const LOG = ${JSON.stringify(fakeLog)};
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
@@ -167,8 +168,9 @@ if (scheduled) {
   let input = "";
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (d) => { input += d; });
-  process.stdin.on("end", () => {
+  process.stdin.on("end", async () => {
     record(input);
+    while (input.includes("MODE:wait") && !existsSync(${JSON.stringify(join(dir, "go"))})) await new Promise((r) => setTimeout(r, 100));
     const mismatch = input.includes("MODE:mismatch");
     out({ type: "system", subtype: "init", tools: mismatch ? ["Bash"] : [], mcp_servers: [], slash_commands: [], permissionMode: "dontAsk" });
     if (mismatch) { setInterval(() => {}, 1000); return; }
@@ -208,6 +210,8 @@ EOF
         prompt: "MODE:mismatch", collect: [collect] },
       { id: "slow", title: "Slow one", schedule: { time: utcHHMM(now + 6 * 3600_000), days: [1, 2, 3, 4, 5, 6, 7] },
         prompt: "Summarise.", collect: [slowCollect], deliver: [deliver] },
+      { id: "wait", title: "Answer on request", schedule: { time: utcHHMM(now + 6 * 3600_000), days: [1, 2, 3, 4, 5, 6, 7] },
+        prompt: "MODE:wait", collect: [collect] },
     ],
   };
   writeFileSync(join(dir, "db", "automations.json"), JSON.stringify(cfg));
@@ -360,6 +364,31 @@ test("scheduled briefing end to end, follow-up, profile check, emergency stop, s
 // a GitHub connection, the real scheduled summary). Switching it off while it
 // collects lets that run finish with the settings it started with; the PR
 // becomes a to-do of the owner.
+test("a chat deleted while its scheduled run is writing gets no journal back", { skip: !POSIX, timeout: 120_000 }, async () => {
+  bridge = await startBridge();
+  const c = await pairedClient();
+  assert.equal((await c.call("POST", "/api/automations/wait/run")).head.status, 202);
+  let sid = null;
+  for (let i = 0; i < 100 && !sid; i++) {
+    sid = (await c.call("GET", "/api/sessions")).body.sessions.find((s) => s.automationId === "wait")?.id || null;
+    await sleep(100);
+  }
+  const files = () => readdirSync(journalDir).filter((f) => f.includes(sid));
+  assert.equal(files().length, 1);
+  assert.equal((await c.call("DELETE", `/api/sessions/${sid}`)).head.status, 200);
+  assert.deepEqual(files(), []);
+  // The model answers only after the removal is over, so nothing but the
+  // missing chat keeps the end of the run out of the journal.
+  const open = () => { const db = new DatabaseSync(join(dir, "db", "db.sqlite")); try { return db.prepare("SELECT COUNT(*) AS n FROM journal_cleanup").get().n; } finally { db.close(); } };
+  for (let i = 0; i < 400 && open(); i++) await sleep(100);
+  assert.equal(open(), 0);
+  writeFileSync(join(dir, "go"), "");
+  await waitRun(c, "wait", (r) => r.state === "done", "run done");
+  assert.deepEqual(files(), []);
+  await c.close();
+  await stopBridge();
+});
+
 test("app briefing: runs without automations.json, survives being switched off mid-run, GitHub PR becomes a to-do", { skip: !POSIX, timeout: 120_000 }, async () => {
   await stopBridge();
   const { renameSync } = await import("node:fs");
