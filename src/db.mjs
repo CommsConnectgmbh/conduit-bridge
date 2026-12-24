@@ -182,7 +182,39 @@ db.exec(`
   );
 `);
 
+// Which chats were deleted, and where each chat's journal is. One row per chat
+// and folder, written before the first journal entry goes there; deleting the
+// chat sets deleted_at in the same transaction. The files are removed for as
+// long as journal_dir is set, also while that folder is missing; afterwards
+// the row stays with the id alone, so that id is never given to a new chat.
+// No foreign key on purpose: the row outlives the chat.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS chat_journals (
+    session_id  TEXT NOT NULL,
+    journal_dir TEXT,
+    deleted_at  INTEGER,
+    UNIQUE (session_id, journal_dir)
+  );
+`);
+
 const Q = {
+  journalFolderAdd: db.prepare(`INSERT OR IGNORE INTO chat_journals (session_id, journal_dir) VALUES (?, ?)`),
+  journalFolderAddMissing: db.prepare(`
+    INSERT INTO chat_journals (session_id, journal_dir)
+    SELECT s.id, ? FROM sessions s
+    WHERE NOT EXISTS (SELECT 1 FROM chat_journals c WHERE c.session_id = s.id AND c.journal_dir IS NOT NULL)
+  `),
+  chatDeleted: db.prepare(`UPDATE chat_journals SET deleted_at = ? WHERE session_id = ? AND journal_dir IS NOT NULL`),
+  chatDeletedAdd: db.prepare(`INSERT INTO chat_journals (session_id, journal_dir, deleted_at) VALUES (?, ?, ?)`),
+  isDeletedChat: db.prepare(`SELECT 1 FROM chat_journals WHERE session_id = ? AND deleted_at IS NOT NULL LIMIT 1`),
+  // Not for a chat that exists: an older bridge does not know this table and
+  // may have used the id again.
+  deletedChatFolders: db.prepare(`
+    SELECT session_id, journal_dir, deleted_at FROM chat_journals c
+    WHERE deleted_at IS NOT NULL AND journal_dir IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = c.session_id)
+  `),
+  chatFolderDone: db.prepare(`UPDATE chat_journals SET journal_dir = NULL WHERE session_id = ? AND journal_dir = ?`),
   upsertSessionGuarded: db.prepare(`
     INSERT INTO sessions (id, user_email, title, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?)
@@ -445,6 +477,7 @@ export function ensureSession(sid, email, title = "Neuer Chat") {
     Q.touchSession.run(now, sid);
     return existing;
   }
+  if (isDeletedChat(sid)) return null;
   // Guarded upsert: the plain ON CONFLICT branch bumped updated_at even when
   // the row belonged to someone else, which reorders their session list and
   // shifts "most recently active" — the signal pairing used to resolve an owner.
@@ -576,8 +609,53 @@ export function sessionOwner(sid) {
   return row ? row.user_email : null;
 }
 
-export function deleteSession(sid, email) {
-  return Q.deleteSession.run(sid, email);
+/**
+ * Delete a chat and note it as deleted, in one transaction. `journalFolder`:
+ * where to look for its journal if no folder was noted for it yet.
+ */
+export function deleteSession(sid, email, journalFolder = "") {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const r = Q.deleteSession.run(sid, email);
+    if (r.changes) noteChatDeleted(sid, journalFolder);
+    db.exec("COMMIT");
+    return r;
+  } catch (e) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw e;
+  }
+}
+
+/** Call inside the transaction that deletes the chat. */
+export function noteChatDeleted(sid, journalFolder = "") {
+  const now = Date.now();
+  if (!Q.chatDeleted.run(now, sid).changes) Q.chatDeletedAdd.run(sid, journalFolder, now);
+}
+
+/** Was a chat with this id deleted? Clients choose the id of a new chat, so
+ *  this has to be asked before one is created. */
+export function isDeletedChat(sid) {
+  return !!Q.isDeletedChat.get(sid);
+}
+
+/** The journal of chat `sid` is about to be written in `folder`. */
+export function noteJournalFolder(sid, folder) {
+  Q.journalFolderAdd.run(sid, folder);
+}
+
+/** Chats from before this table existed: their journal is in `folder`. */
+export function noteMissingJournalFolders(folder) {
+  return Q.journalFolderAddMissing.run(folder).changes;
+}
+
+/** Deleted chats whose files are (still) being removed, one entry per folder. */
+export function deletedChatFolders() {
+  return Q.deletedChatFolders.all().map((r) => ({ sid: r.session_id, folder: r.journal_dir, deletedAt: r.deleted_at }));
+}
+
+/** Nothing left to do in this folder; the id stays noted. */
+export function finishDeletedChatFolder(sid, folder) {
+  Q.chatFolderDone.run(sid, folder);
 }
 
 export function listMessages(sid, email) {

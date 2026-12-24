@@ -4,7 +4,7 @@ import { VAPID_ENV_KEY } from "./bridge-secrets.mjs";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { existsSync, appendFileSync, statSync, writeFileSync, realpathSync, mkdtempSync, rmSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { randomUUID, createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
@@ -24,6 +24,7 @@ import {
   userMessageExists, assistantAfter, setMessageStatus, listSessionAudit, getAuditStep,
   searchHistory, closeStaleTurns, auditForAssistant, closeRunningAuditFor,
   listTasks, listLatestTasks,
+  isDeletedChat, noteChatDeleted, noteJournalFolder, noteMissingJournalFolders, deletedChatFolders, finishDeletedChatFolder,
 } from "./db.mjs";
 import { createJournal, journalDirFromEnv, blockedOf } from "./journal.mjs";
 import { normaliseOrphanGrace, orphanDecision, ORPHAN_GRACE_MAX_MS } from "./orphan-guard.mjs";
@@ -446,11 +447,39 @@ const runtime = new Map();
 // checkpoints (see journal.mjs). The raw checkpoint files agents write stay in
 // a private folder next to the database; only the filtered copy reaches the
 // journal folder, which may be a shared one (CONDUIT_JOURNAL_DIR).
+const JOURNAL_DEFAULT_DIR = join(process.env.DB_DIR || join(homedir(), "Library/conduit-bridge"), "journal");
 const journal = createJournal({
-  dir: journalDirFromEnv(process.env, join(process.env.DB_DIR || join(homedir(), "Library/conduit-bridge"), "journal")),
+  dir: journalDirFromEnv(process.env, JOURNAL_DEFAULT_DIR),
   checkpointDir: join(process.env.DB_DIR || join(homedir(), "Library/conduit-bridge"), "checkpoints"),
+  chatExists: (sid) => sessionOwner(sid) !== null, noteFolder: noteJournalFolder,
   log,
 });
+
+/** Real path of the configured journal folder, also with CONDUIT_JOURNAL=0
+ *  (files from before still go with their chat). While it cannot be reached (a
+ *  drive not mounted yet) the path as configured, so the deletion of a chat
+ *  stays open until the folder is back. */
+function journalFolder() {
+  const dir = resolve(journalDirFromEnv({ ...process.env, CONDUIT_JOURNAL: "" }, JOURNAL_DEFAULT_DIR));
+  try { return realpathSync(dir); } catch { return dir; }
+}
+
+/**
+ * Remove the files of deleted chats: right after a deletion, at startup and in
+ * every housekeeping run. Repeated for 30 days whether or not anything was
+ * left, because an agent that outlives its chat may still save a checkpoint;
+ * longer while a file cannot be removed. The chat's id stays noted for good.
+ */
+const DELETED_CHAT_RECHECK_MS = 30 * 24 * 60 * 60_000;
+function removeDeletedChatFiles() {
+  try {
+    const chats = deletedChatFolders();
+    if (!chats.length) return;
+    for (const c of journal.removeFiles(chats)) {
+      if (Date.now() - c.deletedAt >= DELETED_CHAT_RECHECK_MS) finishDeletedChatFolder(c.sid, c.folder);
+    }
+  } catch (e) { log("error", "chat_files_cleanup_failed", { err: String(e?.message || e).slice(0, 120) }); }
+}
 
 // The overview file (all chats in one place) is rebuilt from the database a
 // moment after anything changed, so a burst of turn events writes it once.
@@ -1506,19 +1535,14 @@ async function handleApi(req, res, u, auth) {
       });
     }
     if (!isMessages && req.method === "DELETE") {
-      const r = deleteSession(sid, email);
+      const r = deleteSession(sid, email, journalFolder());
       // deleteSession is email-scoped in SQL, so changes === 0 means the session
       // either doesn't exist or belongs to someone else. Tearing down the runtime
       // anyway would let any authenticated caller SIGTERM a foreign session's
       // live child and wipe its reconnect state.
       if (!r.changes) return json(res, 404, { ok: false, error: "not found" });
-      if (journal.enabled) {
-        journal.sessionEvent(sid, "deleted");
-        // The agent's raw checkpoint file goes with the chat; the filtered
-        // journal stays (it is the record that the chat existed and ended).
-        journal.forgetCheckpoints(sid);
-        scheduleOverview();
-      }
+      removeDeletedChatFiles();
+      scheduleOverview();
       const rt = runtime.get(sid);
       // Sockets keep the runtime object in their closure. Without closing them,
       // the next prompt on an already-open socket calls ensureSession() and
@@ -3236,9 +3260,11 @@ function handleSocket(ws) {
         return;
       }
 
-      if (rt.deleted) {
+      // The client chooses the id of a new chat; one that was deleted is never
+      // used again, or the new chat would share the old one's file names. The
+      // channel stays open: closing it here would lose this answer.
+      if (rt.deleted || (sessionOwner(sid) === null && isDeletedChat(sid))) {
         send({ type: "error", assistantMessageId: msg.assistantMessageId, message: "This chat was deleted." });
-        try { ws.close(); } catch {}
         return;
       }
 
@@ -3685,9 +3711,13 @@ function runHousekeeping() {
     if ((r.inflight && !r.inflight.done) || r.promptQueue?.length || warmPool?.hasBackgroundWork(sid)) keep.add(sid);
   }
   try {
-    const purged = purgeExpiredHistory(historyDb, { chatDays: HOUSEKEEPING.chatDays, auditDays: HOUSEKEEPING.auditDays, keep });
+    const folder = journalFolder();
+    const purged = purgeExpiredHistory(historyDb, { chatDays: HOUSEKEEPING.chatDays, auditDays: HOUSEKEEPING.auditDays, keep,
+      onDelete: (sid) => noteChatDeleted(sid, folder) });
     if (purged.sessions || purged.audit) log("info", "retention_purged", purged);
+    if (purged.sessions) scheduleOverview();
   } catch (e) { log("error", "retention_failed", { err: String(e?.message || e) }); }
+  removeDeletedChatFiles();
   try { todos?.purge(); } catch (e) { log("error", "todos_purge_failed", { err: String(e?.message || e).slice(0, 120) }); }
   try {
     const n = gcPasteDir();
@@ -3985,6 +4015,9 @@ if (!PAIR_OWNER_EMAIL) {
 }
 
 server.listen(PORT, HOST, () => {
+  // Chats from before the folder was noted. Notes only, removes nothing.
+  try { noteMissingJournalFolders(journalFolder()); } catch (e) { log("error", "journal_folders_not_noted", { err: String(e?.message || e).slice(0, 120) }); }
+  removeDeletedChatFiles();
   try { phase4?.start(); } catch (e) { log("error", "automations_start_failed", { err: String(e?.message || e).slice(0, 200) }); }
   try { claudeLogin?.start(); } catch (e) { log("error", "claude_login_start_failed", { err: String(e?.message || e).slice(0, 200) }); }
   log("info", "bridge_listening", { host: HOST, port: PORT, version: BRIDGE_VERSION, claude: CLAUDE_BIN, cwd: CWD, warm: USE_WARM, db: process.env.DB_DIR || "~/Library/conduit-bridge" });

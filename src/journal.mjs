@@ -35,14 +35,17 @@
 // private folder, written, flushed, renamed over the old one): a crash in the
 // middle leaves the previous saved state, never half of the new one.
 //
+// All of it belongs to the chat: nothing is written for a chat that does not
+// exist (any more), and removeFiles() takes away what a deleted chat left.
+//
 // What the agent is told (agentContext) goes into its system prompt, so it is
 // fixed bridge text plus paths only. Checkpoint content is written by an agent
 // and stays data: the agent is pointed at the file and told to read it as
 // unverified notes, never handed its text as instructions.
 
-import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { ensurePrivateDir, tightenFile, PRIVATE_FILE_MODE } from "./private-fs.mjs";
 
 export const JOURNAL_PREFIX = "Conduit-Journal-";
@@ -63,6 +66,12 @@ const KINDS = new Set([
 const STEP_STATES = new Set(["running", "done", "failed", "interrupted"]);
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,80}$/;
+// The file names of one chat, complete; the group is its (safe) id.
+const JOURNAL_FILES = /^Conduit-Journal-([A-Za-z0-9_-]{1,80}?)(?:-Teil-\d+)?\.md$/;
+// Raw file, the agent's temporary file (agentContext), filtered copy.
+const CHECKPOINT_FILES = /^([A-Za-z0-9_-]{1,80})\.(?:json|json\.tmp|saved\.json)$/;
+// The bridge's own temporary file of a save a crash cut off (persist).
+const CHECKPOINT_TMP = /^\.([A-Za-z0-9_-]{1,80})\.saved\.\d+\.[0-9a-f]{8}\.tmp$/;
 const SAFE_NAME = /^[A-Za-z0-9_.:-]{1,64}$/;
 
 /** An id as-is when it is plainly an id, otherwise a short hash of it. */
@@ -300,10 +309,13 @@ function renderCheckpointLines(cp) {
  * @param {string|null} [o.checkpointDir] private folder for the raw checkpoint
  *                                        files agents write; null disables checkpoints
  * @param {(level:string,msg:string,meta?:object)=>void} [o.log]
+ * @param {(sid:string)=>boolean} [o.chatExists]
+ * @param {(sid:string,folder:string)=>void} [o.noteFolder] told the real path
+ *                                        of the folder before a chat's journal is written there
  * @param {() => number} [o.now]
  * @param {number} [o.maxFileBytes]
  */
-export function createJournal({ dir, checkpointDir = null, log = () => {}, now = Date.now, maxFileBytes = DEFAULT_MAX_FILE_BYTES } = {}) {
+export function createJournal({ dir, checkpointDir = null, log = () => {}, chatExists = () => true, noteFolder = () => {}, now = Date.now, maxFileBytes = DEFAULT_MAX_FILE_BYTES } = {}) {
   const enabled = !!dir;
   const cpEnabled = enabled && !!checkpointDir;
   let ready = false;
@@ -393,6 +405,8 @@ export function createJournal({ dir, checkpointDir = null, log = () => {}, now =
     if (!ensureDir()) return false;
     const file = fileFor(sid);
     try {
+      if (!chatExists(sid)) return false;
+      noteFolder(sid, realpathSync(dir));
       let previous = null;
       if (existsSync(file) && statSync(file).size + Buffer.byteLength(text) > maxFileBytes) previous = rotate(sid, file);
       const fresh = !existsSync(file);
@@ -461,7 +475,7 @@ export function createJournal({ dir, checkpointDir = null, log = () => {}, now =
    * end of every turn and for turns a restart cut off.
    */
   function ingestCheckpoint(sid, { assistantId = null } = {}) {
-    if (!cpEnabled) return null;
+    if (!cpEnabled || !chatExists(sid)) return null;
     // A save that failed earlier is retried first, whatever the raw file does.
     if (unsaved.has(sid)) persist(sid, unsaved.get(sid));
     const file = checkpointFileFor(sid);
@@ -616,7 +630,7 @@ export function createJournal({ dir, checkpointDir = null, log = () => {}, now =
       lines.push(
         `- Checkpoint file: ${cpFile} (also in $CONDUIT_CHECKPOINT_FILE). At each milestone of a longer task (a step finished, something verified, before a long or risky step, when blocked), replace it with the current state as JSON:`,
         '  {"summary":"...","done":["..."],"verified":[{"claim":"...","evidence":"path of a test log, command or commit"}],"next":"...","blocked":null,"artifacts":["path or URL"]}',
-        "  Replace it atomically: write the complete JSON to a temporary file in the same folder, then rename it over the checkpoint file, so a half-written file is never read.",
+        `  Replace it atomically: write the complete JSON to ${cpFile}.tmp (exactly this name), then rename it over the checkpoint file, so a half-written file is never read.`,
         "  Keep each value short. Never include secrets, credentials, personal or customer data, or raw command output. The bridge filters it and copies it into the journal as your declaration, not as independently verified proof.",
       );
       const cp = lastCheckpoint(sid);
@@ -636,26 +650,80 @@ export function createJournal({ dir, checkpointDir = null, log = () => {}, now =
     return env;
   }
 
-  /** Remove a session's raw and saved checkpoint (the chat was deleted). */
-  function forgetCheckpoints(sid) {
-    if (!cpEnabled) return;
-    latest.delete(sid);
-    seen.delete(sid);
-    rejected.delete(sid);
-    unsaved.delete(sid);
-    succeeded("checkpoint_save", sid);
+  /** The chat (its safe id) a journal file belongs to. `X-Teil-1.md` is part 1
+   *  of chat X, or the journal of a chat with the id `X-Teil-1` (clients choose
+   *  the ids); then the head of the file says which. */
+  function journalOwner(file, id, whole) {
+    if (whole === id || !lstatSync(file).isFile()) return id;
+    return /^- Sitzung: `([^`]+)`$/m.exec(readFileSync(file, "utf8"))?.[1] === whole ? whole : id;
+  }
+
+  /** In `dir`, remove the files whose complete name belongs to one of `ids`.
+   *  Links are removed, never followed; folders stay. */
+  function removeNamed(dir, patterns, ids, what) {
     let ok = true;
-    for (const f of [checkpointFileFor(sid), savedFileFor(sid)]) {
-      try { rmSync(f, { force: true }); } catch (e) { ok = false; fail("checkpoint_delete", e, sid); }
+    for (const name of readdirSync(dir)) {
+      const id = patterns.map((re) => re.exec(name)?.[1]).find(Boolean);
+      if (!id) continue;
+      const whole = patterns.includes(JOURNAL_FILES) ? name.slice(JOURNAL_PREFIX.length, -".md".length) : id;
+      if (!ids.has(id) && !ids.has(whole)) continue;
+      const file = join(dir, name);
+      try {
+        if (!ids.has(journalOwner(file, id, whole))) continue;
+        if (!lstatSync(file).isDirectory()) unlinkSync(file);
+      } catch (e) { if (e?.code !== "ENOENT") { ok = false; fail(what, e); } }
     }
-    // Temporary files a crash left in the middle of a save.
-    const tmpPrefix = `.${safeId(sid)}.saved.`;
-    try {
-      for (const f of readdirSync(checkpointDir)) {
-        if (f.startsWith(tmpPrefix) && f.endsWith(".tmp")) rmSync(join(checkpointDir, f), { force: true });
-      }
-    } catch { /* folder gone: nothing left */ }
-    if (ok) succeeded("checkpoint_delete", sid);
+    return ok;
+  }
+
+  /** Take the entries of `ids` out of an overview this process may not be
+   *  writing any more (journal switched off, another folder since). */
+  function dropFromOverview(dir, ids) {
+    const file = join(dir, OVERVIEW_FILE);
+    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+    let drop = false;
+    const before = readFileSync(file, "utf8").split("\n");
+    const after = before.filter((line) => {
+      if (!line.startsWith("  ")) drop = ids.has(/^- .* · Sitzung `([^`]+)`/.exec(line)?.[1]);
+      return !drop;
+    });
+    if (after.length < before.length) replaceOverview(dir, after.join("\n"));
+  }
+
+  /**
+   * Remove what deleted chats left: journal (all parts), checkpoints, overview
+   * entry. `chats`: { sid, folder }, the folder as noted by noteFolder ("" for
+   * none). Works with the journal switched off too. Can be repeated at any
+   * time. Returns the entries that are done; one whose folder is missing is
+   * not (a drive may be unplugged), but is no error either.
+   */
+  function removeFiles(chats) {
+    for (const { sid } of chats) {
+      for (const m of [latest, seen, rejected, unsaved]) m.delete(sid);
+      succeeded("write", sid);
+      succeeded("checkpoint_save", sid);
+    }
+    succeeded("checkpoint_delete");
+    succeeded("journal_delete");
+    const idsOf = (list) => new Set(list.map((c) => safeId(c.sid)));
+    let cpOk = true;
+    try { if (checkpointDir) cpOk = removeNamed(checkpointDir, [CHECKPOINT_FILES, CHECKPOINT_TMP], idsOf(chats), "checkpoint_delete"); }
+    catch (e) { if (e?.code !== "ENOENT") { cpOk = false; fail("checkpoint_delete", e); } }
+    const done = [];
+    for (const folder of new Set(chats.map((c) => c.folder))) {
+      const here = chats.filter((c) => c.folder === folder);
+      try {
+        if (folder) {
+          // Only the very folder that was noted: absolute, no "..", and not
+          // replaced by a link to somewhere else since.
+          if (!isAbsolute(folder) || realpathSync(folder) !== folder) throw Object.assign(new Error("not the noted folder"), { code: "EFOLDERCHANGED" });
+          if (!removeNamed(folder, [JOURNAL_FILES], idsOf(here), "journal_delete")) continue;
+          dropFromOverview(folder, idsOf(here));
+        }
+        if (cpOk) done.push(...here);
+      } catch (e) { if (e?.code !== "ENOENT") fail("journal_delete", e); }
+    }
+    return done;
   }
 
   /**
@@ -718,6 +786,19 @@ export function createJournal({ dir, checkpointDir = null, log = () => {}, now =
       ...section("Braucht Aufmerksamkeit", groups.attention, "Nichts offen."),
       ...section(`Abgeschlossen${groups.done.length > DONE_SHOWN ? `, neueste ${DONE_SHOWN}` : ""}`, groups.done.slice(0, DONE_SHOWN), "Noch nichts abgeschlossen."),
     ].join("\n");
+    try {
+      replaceOverview(dir, text);
+      st.overviewAt = now();
+      succeeded("overview");
+      return true;
+    } catch (e) {
+      fail("overview", e);
+      return false;
+    }
+  }
+
+  /** Written to a temporary file, then renamed; throws when that fails. */
+  function replaceOverview(dir, text) {
     const target = join(dir, OVERVIEW_FILE);
     const tmp = join(dir, `.${OVERVIEW_FILE}.${process.pid}.${createHash("sha256").update(String(Math.random())).digest("hex").slice(0, 8)}.tmp`);
     let fd = null;
@@ -734,14 +815,10 @@ export function createJournal({ dir, checkpointDir = null, log = () => {}, now =
       fd = null;
       tightenFile(tmp);
       renameSync(tmp, target);
-      st.overviewAt = now();
-      succeeded("overview");
-      return true;
     } catch (e) {
       if (fd != null) { try { closeSync(fd); } catch { /* already failing */ } }
       try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
-      fail("overview", e);
-      return false;
+      throw e;
     }
   }
 
@@ -769,7 +846,7 @@ export function createJournal({ dir, checkpointDir = null, log = () => {}, now =
 
   return {
     enabled, dir: enabled ? dir : null, fileFor, checkpointFileFor,
-    turnAccepted, turnFinished, sessionEvent, ingestCheckpoint, lastCheckpoint, forgetCheckpoints,
+    turnAccepted, turnFinished, sessionEvent, ingestCheckpoint, lastCheckpoint, removeFiles,
     agentContext, agentEnv, writeOverview, status,
   };
 }

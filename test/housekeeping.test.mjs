@@ -19,7 +19,7 @@ process.on("exit", () => {
 });
 
 process.env.DB_DIR = join(dir, "db");
-const { db } = await import("../src/db.mjs");
+const { db, deleteSession, ensureSession, isDeletedChat, noteChatDeleted, noteJournalFolder, noteMissingJournalFolders, deletedChatFolders, finishDeletedChatFolder } = await import("../src/db.mjs");
 closeDb = () => db.close();
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -71,6 +71,75 @@ test("chats past the retention go with their messages and audit; recent and busy
   assert.deepEqual(ids("messages"), ["m3", "m4", "m5"]);
   assert.deepEqual(ids("audit_log"), ["a2"]);
   db.prepare("DELETE FROM sessions").run();
+});
+
+const deleted = () => deletedChatFolders().map((c) => [c.sid, c.folder]).sort();
+const clearAll = () => db.exec("DELETE FROM sessions; DELETE FROM chat_journals");
+const OWNER = "u@example.com";
+
+test("only chats that were really removed are noted as deleted", () => {
+  chat("stays", 40);
+  chat("goes", 40);
+  // A DELETE that has no effect.
+  db.exec("CREATE TEMP TRIGGER keep_it BEFORE DELETE ON sessions WHEN OLD.id = 'stays' BEGIN SELECT RAISE(IGNORE); END");
+  try {
+    assert.deepEqual(purgeExpiredHistory(db, { chatDays: 30, now: NOW, onDelete: (id) => noteChatDeleted(id, "/j") }), { sessions: 1, audit: 0 });
+    assert.equal(deleteSession("stays", OWNER, "/j").changes, 0);
+  } finally { db.exec("DROP TRIGGER keep_it"); }
+  assert.equal(deleteSession("stays", "someone@example.org", "/j").changes, 0);
+  assert.deepEqual([deleted(), ids("sessions"), isDeletedChat("stays")], [[["goes", "/j"]], ["stays"], false]);
+  clearAll();
+});
+
+test("a chat and the note that it was deleted are stored together or not at all", () => {
+  const purge = () => purgeExpiredHistory(db, { chatDays: 30, now: NOW, onDelete: (id) => noteChatDeleted(id, "/j") });
+  chat("x1", 40);
+  chat("x2", 40);
+  // The second chat cannot be deleted: the first one comes back, its note goes.
+  db.exec("CREATE TEMP TRIGGER fail_it BEFORE DELETE ON sessions WHEN OLD.id = 'x2' BEGIN SELECT RAISE(ABORT, 'no'); END");
+  try { assert.throws(purge, /no/); } finally { db.exec("DROP TRIGGER fail_it"); }
+  // The note cannot be stored: the chat stays.
+  db.exec("CREATE TEMP TRIGGER fail_note BEFORE INSERT ON chat_journals BEGIN SELECT RAISE(ABORT, 'full'); END");
+  try {
+    assert.throws(purge, /full/);
+    assert.throws(() => deleteSession("x1", OWNER, "/j"), /full/);
+  } finally { db.exec("DROP TRIGGER fail_note"); }
+  assert.deepEqual([ids("sessions"), deleted()], [["x1", "x2"], []]);
+  clearAll();
+});
+
+test("every folder a chat's journal was written in is noted before the deletion", () => {
+  chat("moved", 1);
+  chat("before", 1);
+  noteJournalFolder("moved", "/a");
+  noteJournalFolder("moved", "/b");
+  noteJournalFolder("moved", "/a");
+  // Chats from before the table existed get the current folder, others keep theirs.
+  assert.equal(noteMissingJournalFolders("/c"), 1);
+  assert.equal(noteMissingJournalFolders("/d"), 0);
+  assert.deepEqual(deleted(), [], "noting a folder deletes nothing");
+  for (const id of ["moved", "before"]) deleteSession(id, OWNER, "/current");
+  assert.deepEqual(deleted(), [["before", "/c"], ["moved", "/a"], ["moved", "/b"]]);
+  clearAll();
+});
+
+test("the id of a deleted chat is never used again, also when its files are long gone", () => {
+  assert.equal(ensureSession("used", OWNER).id, "used");
+  deleteSession("used", OWNER, "/j");
+  assert.equal(ensureSession("used", OWNER), null);
+  finishDeletedChatFolder("used", "/j");
+  assert.deepEqual(deleted(), []);
+  assert.deepEqual([ensureSession("used", OWNER), ensureSession("used", "someone@example.org"), ids("sessions")], [null, null, []]);
+  assert.equal(ensureSession("fresh", OWNER).id, "fresh");
+  // An older bridge does not know the rule. A chat it made is left alone here
+  // until it is deleted in turn.
+  chat("used", 1);
+  noteMissingJournalFolders("/k");
+  assert.equal(ensureSession("used", OWNER).id, "used");
+  assert.deepEqual(deleted(), []);
+  deleteSession("used", OWNER, "/j");
+  assert.deepEqual(deleted(), [["used", "/k"]]);
+  clearAll();
 });
 
 test("audit retention trims old steps but keeps the chats and running steps", () => {
