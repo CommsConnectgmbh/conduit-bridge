@@ -17,7 +17,12 @@ import { getEngine, isQueuedTurnResult } from "./engines.mjs";
 import { noteClaudeModel } from "./models.mjs";
 const resolveClaudeModel = (m) => getEngine("claude").resolveModel(m);
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
+
+// From the end of a background task to the turn the CLI starts for it: 0.05 to
+// 0.14 s measured (claude 2.1.354). Generous, since it only delays a kill.
+const FOLLOW_UP_GRACE_MS = 10_000;
 
 // One NDJSON event may not exceed this; see onStdout.
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
@@ -25,6 +30,8 @@ const MAX_LINE_BYTES = 8 * 1024 * 1024;
 /** An event that shows the CLI talks to the model (see firstReplyMs). */
 export function isModelActivity(ev) {
   if (!ev || typeof ev !== "object") return false;
+  // The CLI confirming that it took a prompt (--replay-user-messages).
+  if (ev.isReplay) return false;
   if (ev.type === "stream_event" || ev.type === "assistant" || ev.type === "user" || ev.type === "result") return true;
   return ev.type === "system" && ev.subtype === "api_retry";
 }
@@ -70,6 +77,16 @@ export function createWarmPool({
   hookMaxMs = 600_000,
   // Told when a turn is given up this way (sid, seconds, stderr tail).
   onNoReply = null,
+  // Work goes on after a turn's result: background agents and Bash commands
+  // run in the same process, and when one ends the CLI starts a turn of its
+  // own. Such a process is neither idle nor evictable. Each task counts for at
+  // most this long after it started, so a dev server or a hung command cannot
+  // hold a pool slot for good; long agent runs still fit. 0 = tasks do not
+  // count. Overridable via CONDUIT_WARM_BG_MAX_MS.
+  bgMaxMs = 4 * 3600_000,
+  // Called with { sid, model, readOnly } at the first output of a turn the CLI
+  // started by itself. Returns handlers as for runTurn, or null to drop it.
+  onFollowUp = null,
 }) {
   /** sid -> proc */
   const procs = new Map();
@@ -94,16 +111,43 @@ export function createWarmPool({
     log("info", "warm_kill", { sid: p.sid, reason });
   }
 
+  /** Work beyond a turn we know of: a background task, or the CLI's own turn. */
+  function hasBackground(p) {
+    if (!p.alive || p.busy) return false;
+    const now = Date.now();
+    if (p.selfTurn && now - p.lastOutAt <= stallMs) return true;
+    if (now < p.followUpUntil) return true;
+    for (const since of p.bgTasks.values()) if (now - since < bgMaxMs) return true;
+    return false;
+  }
+
+  /** The CLI's complete list of running background tasks (never a delta). */
+  function onBackgroundTasks(p, list) {
+    const now = Date.now();
+    const next = new Map();
+    for (const task of list) {
+      const key = `${task?.task_id}/${task?.run_id}`;
+      next.set(key, p.bgTasks.get(key) ?? now);
+    }
+    const ended = [...p.bgTasks.keys()].some((key) => !next.has(key));
+    p.bgTasks = next;
+    if (ended) {
+      p.lastUsed = now;
+      p.followUpUntil = now + FOLLOW_UP_GRACE_MS;
+    }
+    log("info", "warm_background", { sid: p.sid, tasks: next.size });
+  }
+
   /** @returns {boolean} true when there is room for another proc. */
   function evictIfNeeded() {
     if (procs.size < maxWarm) return true;
     let lru = null;
     for (const p of procs.values()) {
-      if (p.busy) continue;
+      if (p.busy || hasBackground(p)) continue;
       if (!lru || p.lastUsed < lru.lastUsed) lru = p;
     }
     if (lru) { killProc(lru, "evict"); return true; }
-    // Every proc is busy — nothing evictable. maxWarm has to be a hard ceiling
+    // Every proc is at work — nothing evictable. maxWarm has to be a hard ceiling
     // here, not a hint: spawning anyway let the pool grow without bound (one
     // long-running turn per session, each claude dragging its own MCP servers
     // and tool subprocesses behind it) until the machine gave out.
@@ -113,7 +157,11 @@ export function createWarmPool({
   const idleTimer = setInterval(() => {
     const now = Date.now();
     for (const p of [...procs.values()]) {
-      if (!p.busy && now - p.lastUsed > idleMs) { killProc(p, "idle"); continue; }
+      if (!p.busy && now - p.lastUsed > idleMs && !hasBackground(p)) {
+        if (p.bgTasks.size) log("warn", "warm_background_limit", { sid: p.sid, tasks: p.bgTasks.size, bgMaxMs });
+        killProc(p, "idle");
+        continue;
+      }
       // Busy but silent past the stall window → the turn is wedged and will
       // never resolve on its own. Surface a clear error (so the UI stops showing
       // "Stockt seit Xs" forever and the user can retry) and kill the proc; the
@@ -214,18 +262,47 @@ export function createWarmPool({
     t.handlers.onChunk?.(sep + txt);
   }
 
+  /** The first output of a turn the CLI started by itself opens it for the caller. */
+  function openFollowUp(p, ev) {
+    if (ev.parent_tool_use_id) return null; // a background agent talking
+    const speaks = ev.type === "stream_event"
+      ? ev.event?.type === "content_block_delta" && !!ev.event.delta?.text
+      : ev.type === "assistant" && Array.isArray(ev.message?.content)
+        && ev.message.content.some((b) => b.type === "tool_use" || (b.type === "text" && b.text));
+    if (!speaks || !p.alive || p.selfTurn === "dropped") return null;
+    const handlers = onFollowUp?.({ sid: p.sid, model: p.model, readOnly: p.readOnly });
+    if (!handlers) { p.selfTurn = "dropped"; return null; }
+    p.busy = true;
+    p.lastUsed = Date.now();
+    p.turn = { handlers, followUp: true, sawDelta: false, finished: false, replyTimer: null, replyArmed: false, hooksRunning: 0 };
+    log("info", "warm_follow_up", { sid: p.sid });
+    return p.turn;
+  }
+
   function routeEvent(p, line) {
     let ev;
     try { ev = JSON.parse(line); } catch { return; }
-    const t = p.turn;
+    let t = p.turn;
 
     if (ev.type === "system" && ev.subtype === "init" && ev.session_id) {
       noteClaudeModel(ev.model);
       p.claudeSessionId = ev.session_id;
+      // Every turn opens with an init; without a prompt of ours it is the CLI's.
+      if (!t) p.selfTurn = true;
       t?.handlers.onSessionId?.(ev.session_id);
       return;
     }
+    if (ev.type === "system" && ev.subtype === "background_tasks_changed" && Array.isArray(ev.tasks)) {
+      onBackgroundTasks(p, ev.tasks);
+      return;
+    }
+    if (!t && p.selfTurn) t = openFollowUp(p, ev);
+    if (!t && ev.type === "result") { p.selfTurn = false; p.lastUsed = Date.now(); }
     if (!t || t.finished) return;
+    if (ev.type === "user" && ev.isReplay) {
+      if (t.uuid && ev.uuid === t.uuid) t.taken = true;
+      return;
+    }
     // Only the model side counts: a stream event, a message, a result, or the
     // CLI's notice that it is retrying the API. Hook and status events come
     // before any request and say nothing about whether one will ever be sent.
@@ -266,7 +343,7 @@ export function createWarmPool({
       for (const block of ev.message.content) {
         if (block.type === "tool_use") {
           t.handlers.onToolUse?.(block);
-        } else if (block.type === "text" && !t.sawDelta && typeof block.text === "string" && block.text) {
+        } else if (block.type === "text" && !t.sawDelta && !ev.parent_tool_use_id && typeof block.text === "string" && block.text) {
           t.newBlock = true;
           emitText(t, block.text);
         }
@@ -282,7 +359,10 @@ export function createWarmPool({
       }
       return;
     }
-    if (ev.type === "result" && isQueuedTurnResult(ev)) {
+    if (ev.type === "result") p.selfTurn = false;
+    // Unless the CLI had taken the prompt into that turn (it does so when a
+    // prompt arrives while its own turn runs): then no other result follows.
+    if (ev.type === "result" && isQueuedTurnResult(ev) && !t.followUp && !t.taken) {
       // A turn the CLI queued by itself ended (on --resume: the notifications
       // of background tasks the previous process left behind), not the prompt.
       // Taken as the prompt's end, the turn read as empty, the caller re-ran
@@ -366,6 +446,8 @@ export function createWarmPool({
       "--output-format", "stream-json",
       "--include-partial-messages",
       "--verbose",
+      // Says when the CLI takes a prompt, see `taken` in routeEvent.
+      "--replay-user-messages",
       // Same policy as the one-shot path (agent-policy.mjs); default
       // bypassPermissions.
       ...getEngine("claude").permissionArgs({ readOnly }),
@@ -396,6 +478,9 @@ export function createWarmPool({
       outDecoder: new StringDecoder("utf8"),
       exitedAt: 0, markExited: null, exited: null,
       firstOutAt: 0, startupTimer: null,
+      // Background tasks (key -> first seen), the CLI's own turn, and until
+      // when one is expected to start; see hasBackground.
+      bgTasks: new Map(), selfTurn: false, followUpUntil: 0,
     };
     if (startupMs > 0) {
       p.startupTimer = setTimeout(() => onStartupTimeout(p), startupMs);
@@ -449,11 +534,11 @@ export function createWarmPool({
     p.busy = true;
     p.lastUsed = Date.now();
     p.lastOutAt = Date.now();
-    const turn = { handlers, sawDelta: false, finished: false, replyTimer: null, replyArmed: false, hooksRunning: 0 };
+    const turn = { handlers, uuid: randomUUID(), taken: false, sawDelta: false, finished: false, replyTimer: null, replyArmed: false, hooksRunning: 0 };
     p.turn = turn;
     try {
       p.child.stdin.write(
-        JSON.stringify({ type: "user", message: { role: "user", content: prompt } }) + "\n",
+        JSON.stringify({ type: "user", uuid: turn.uuid, message: { role: "user", content: prompt } }) + "\n",
       );
       armReply(p, turn);
     } catch (e) {
@@ -498,10 +583,17 @@ export function createWarmPool({
     return !!(p && p.alive);
   }
 
+  /** Processes at work without a turn of ours (see hasBackground). */
+  function backgroundCount() { return [...procs.values()].filter(hasBackground).length; }
+  function hasBackgroundWork(sid) {
+    const p = procs.get(sid);
+    return !!p && hasBackground(p);
+  }
+
   function killAll() { for (const p of [...procs.values()]) killProc(p, "shutdown"); }
   function stats() {
     return { warm: procs.size, busy: [...procs.values()].filter((p) => p.busy).length };
   }
 
-  return { runTurn, stop, retire, has, killAll, stats };
+  return { runTurn, stop, retire, has, backgroundCount, hasBackgroundWork, killAll, stats };
 }
