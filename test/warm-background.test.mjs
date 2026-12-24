@@ -5,6 +5,7 @@
 import { test, afterEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { ChildProcess } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -55,9 +56,9 @@ function setup(scripts, { maxWarm = 4, env = {}, ...poolOpts } = {}) {
     envFor: (sid) => ({ FAKE_CLAUDE_SCRIPT: files[sid] }),
     log: (lvl, msg, meta) => logs.push({ lvl, msg, meta }), maxWarm,
     onFollowUp: (info) => {
-      const f = { info, chunks: [], tools: [], done: false, error: null };
+      const f = { info, chunks: [], tools: [], done: false, error: null, ends: 0 };
       followUps.push(f);
-      return { onChunk: (c) => f.chunks.push(c), onToolUse: (b) => f.tools.push(b.name), onDone: () => { f.done = true; }, onError: (m) => { f.error = m; } };
+      return { onChunk: (c) => f.chunks.push(c), onToolUse: (b) => f.tools.push(b.name), onDone: () => { f.done = true; f.ends++; }, onError: (m) => { f.error = m; f.ends++; } };
     },
     ...poolOpts,
   });
@@ -67,9 +68,9 @@ function setup(scripts, { maxWarm = 4, env = {}, ...poolOpts } = {}) {
     rmSync(dir, { recursive: true, force: true });
   });
   const turn = (sid) => {
-    const t = { chunks: [], tools: [], done: false, error: null };
+    const t = { chunks: [], tools: [], done: false, error: null, ends: 0 };
     pool.runTurn({ sid, sess: null, cwd: dir, prompt: "hi",
-      handlers: { onChunk: (c) => t.chunks.push(c), onToolUse: (b) => t.tools.push(b.name), onDone: () => { t.done = true; }, onError: (m) => { t.error = m; } } });
+      handlers: { onChunk: (c) => t.chunks.push(c), onToolUse: (b) => t.tools.push(b.name), onDone: () => { t.done = true; t.ends++; }, onError: (m, info) => { t.error = m; t.info = info; t.ends++; } } });
     return t;
   };
   const finished = async (sid) => { await pool.ready; const t = turn(sid); await until(() => t.done || t.error, "turn end"); assert.equal(t.error, null); return t; };
@@ -78,7 +79,7 @@ function setup(scripts, { maxWarm = 4, env = {}, ...poolOpts } = {}) {
   // The number of running background tasks the pool was told of last.
   const taskCount = () => logs.filter((l) => l.msg === "warm_background").at(-1)?.meta.tasks;
   const kills = () => logs.filter((l) => l.msg === "warm_kill").map((l) => `${l.meta.sid}:${l.meta.reason}`);
-  return { dir, pool, logs, followUps, turn, finished, pass, kills, taskCount, go: (n) => writeFileSync(join(dir, n), "") };
+  return { dir, files, pool, logs, followUps, turn, finished, pass, kills, taskCount, go: (n) => writeFileSync(join(dir, n), "") };
 }
 
 test("a process without background work is still ended when idle", opts, async () => {
@@ -272,16 +273,114 @@ test("shutting down also ends a question to the CLI that is still open", opts, a
   await until(() => answered, "the end of the --help process", 5_000);
 });
 
-test("without the option, a prompt answered inside claude's own turn still ends", opts, async () => {
-  const s = setup({ a: () => [...STARTS_TASK, "prompt", tasks(), INIT, text("both answered"), QUEUED_RESULT] }, OLD_CLI);
+// Without confirmations the output cannot be told apart, so nothing is guessed:
+// as before background work was looked after, claude's own turns are not shown
+// and a prompt gets everything from its start to its own result.
+test("without the option, claude's own turn is not shown, but keeps its process", opts, async () => {
+  const s = setup({ a: (d) => [...STARTS_TASK, tasks(), INIT, tasks(), delta("own report"), { waitFile: join(d, "end") }, QUEUED_RESULT, tasks("b2"), tasks(), { waitFile: join(d, "never") }],
+    b: () => [INIT] }, { ...OLD_CLI, maxWarm: 1 });
   await s.finished("a");
-  assert.deepEqual((await s.finished("a")).chunks, ["both answered"]);
+  await until(() => s.logs.filter((l) => l.msg === "warm_background").length === 3, "the own turn");
+  await new Promise((r) => realSetTimeout(r, 200));
+  s.pass(10 * MIN);
+  assert.deepEqual([s.pool.backgroundCount(), s.pool.ownTurn("a"), s.kills()], [1, false, []]);
+  assert.match(s.turn("b").error, /warm pool exhausted/);
+  s.go("end");
+  await until(() => s.logs.filter((l) => l.msg === "warm_background").length === 5, "its end");
+  s.pass(5 * MIN);
+  assert.equal(s.pool.backgroundCount(), 0);
+  assert.equal(s.followUps.length, 0);
+  s.pass(5 * MIN);
+  assert.deepEqual(s.kills(), ["a:idle"]);
 });
 
-test("without the option, the result of claude's own turn does not end a prompt whose turn follows", opts, async () => {
-  const s = setup({ a: () => [...STARTS_TASK, "prompt", tasks(), INIT, text("own"), QUEUED_RESULT, { wait: 100 }, INIT, text("the answer"), RESULT] }, OLD_CLI);
+test("without the option, a prompt goes to claude at once and only its own result ends it", opts, async () => {
+  const s = setup({
+    before: () => [...STARTS_TASK, "prompt", tasks(), INIT, text("own"), QUEUED_RESULT, { wait: 3500 }, INIT, text("the answer"), RESULT],
+    during: () => [...STARTS_TASK, tasks(), INIT, tasks("b2"), "prompt", toolUse("t1"), delta("own "), QUEUED_RESULT, INIT, delta("the answer"), RESULT],
+  }, OLD_CLI);
+  for (const sid of ["before", "during"]) {
+    await s.finished(sid);
+    if (sid === "during") await until(() => s.logs.filter((l) => l.msg === "warm_background" && l.meta.sid === sid).length === 3, "the own turn's start");
+    const t = await s.finished(sid);
+    assert.match(t.chunks.join(""), /^own\s+the answer$/);
+    assert.equal(s.pool.stats().busy, 0);
+  }
+  assert.equal(s.followUps.length, 0);
+});
+
+/** How claude's own turn can end. `then`: what the stand-in does after "end". */
+const ENDS = {
+  result: { then: [QUEUED_RESULT, "prompt", INIT, "replay", delta("next answer"), RESULT], error: null },
+  stall: { act: (s) => s.pass(21 * MIN), error: /stalled/ },
+  crash: { then: [{ exit: 1 }], error: /exited \(code 1/ },
+  stop: { act: (s) => s.pool.stop("a"), error: /exited/, deliberate: true },
+  shutdown: { act: (s) => s.pool.killAll(), error: /exited/, deliberate: true },
+};
+for (const [end, e] of Object.entries(ENDS)) for (const shown of [true, false]) for (const prompt of ["none", "waits", "written"]) {
+  test(`own turn ${shown ? "with" : "without"} output, prompt ${prompt}, ended by ${end}: everything is released once`, opts, async () => {
+    const next = [INIT, "prompt", "replay", delta("next answer"), RESULT];
+    next.push(...next.slice(1));
+    let starts = 0, ownEnds = 0;
+    const s = setup({
+      a: (d) => [...STARTS_TASK, ...(prompt === "written" ? ["prompt"] : []), tasks(), INIT, { type: "stream_event", event: { type: "message_start" }, parent_tool_use_id: null },
+        ...(shown ? [delta("own report")] : []), tasks("x"), tasks(), { waitFile: join(d, "end") },
+        ...(prompt === "written" ? (e.then || []).filter((x) => x !== "prompt") : e.then || []), { waitFile: join(d, "never") }],
+      b: () => next,
+    }, { stallMs: 20 * MIN, idleMs: 600 * MIN, onOwnTurnEnd: () => { ownEnds++; },
+      envFor: (sid) => ({ FAKE_CLAUDE_SCRIPT: s.files[starts++ ? "b" : sid] }) });
+    await s.finished("a");
+    const events = () => s.logs.filter((l) => l.msg === "warm_background").length;
+    const t = prompt === "written" ? s.turn("a") : null;
+    await until(() => events() === 4, "the own turn");
+    assert.equal(s.followUps.length, shown ? 1 : 0);
+    const w = prompt === "waits" ? s.turn("a") : t;
+    e.act?.(s);
+    s.go("end");
+    if (e.error) await until(() => s.logs.some((l) => l.msg === "warm_exit"), "the end of the process");
+    if (w) {
+      await until(() => w.done || w.error, "the end of the prompt");
+      if (e.deliberate) assert.match(w.error, /exited/);
+      // Written, and the process gone: reported as not run, so the caller runs it.
+      else if (prompt === "written" && e.error) assert.deepEqual([w.chunks, w.info, !!w.error], [[], undefined, true]);
+      else assert.deepEqual([w.error, w.chunks], [null, ["next answer"]]);
+    }
+    if (shown) {
+      await until(() => s.followUps[0].ends, "the end of the own turn");
+      const f = s.followUps[0];
+      assert.deepEqual([f.chunks, f.ends], [["own report"], 1]);
+      if (e.error) assert.match(f.error, e.error); else assert.equal(f.error, null);
+    } else await until(() => ownEnds, "the end of the own turn");
+    s.pass(MIN);
+    await new Promise((r) => realSetTimeout(r, 50));
+    assert.deepEqual([s.pool.backgroundCount(), s.pool.stats().busy, s.pool.ownTurn("a")], [0, 0, false]);
+    assert.equal(ownEnds, shown ? 0 : 1, "told once, and only if nobody has handlers for it");
+    if (w) assert.equal(w.ends, 1);
+    // The next prompt runs, whatever ended the turn before.
+    if (end !== "result") { starts = 1; assert.deepEqual((await s.finished("a")).chunks, ["next answer"]); }
+  });
+}
+
+test("a process whose exit is never reported does not keep its turns", opts, async () => {
+  const s = setup({ a: () => [...STARTS_TASK, tasks(), INIT, delta("own report")] });
   await s.finished("a");
-  assert.match((await s.finished("a")).chunks.join(""), /the answer$/);
+  await until(() => s.followUps[0]?.chunks.length, "the own turn");
+  // Stuck in the kernel, seen from here: it is killed, but no exit arrives.
+  const { emit } = ChildProcess.prototype;
+  let exit = null;
+  ChildProcess.prototype.emit = function (name, ...a) {
+    if (name !== "exit") return emit.call(this, name, ...a);
+    exit = () => emit.call(this, name, ...a);
+    return true;
+  };
+  try {
+    s.pool.stop("a");
+    assert.deepEqual([s.pool.has("a"), s.followUps[0].error], [true, null], "still to be reported");
+    await until(() => s.followUps[0].error && exit, "the end without an exit");
+    assert.equal(s.pool.has("a"), false);
+  } finally { ChildProcess.prototype.emit = emit; }
+  exit();
+  assert.equal(s.followUps[0].ends, 1);
 });
 
 test("bgMaxMs 0: neither a task nor its end holds the process, a turn claude has begun does", opts, async () => {
