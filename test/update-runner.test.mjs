@@ -158,6 +158,8 @@ test("busy work: every unfinished turn, queued prompts and the Alexa slot; finis
   assert.equal(countBusyWork(m, { alexaBusy: true }), 3);
   m.clear();
   assert.equal(countBusyWork(m, { alexaBusy: true }), 1);
+  // Warm processes whose turn is over but whose background work is not.
+  assert.equal(countBusyWork(m, { background: 2 }), 2);
 });
 
 test("queue and Alexa each hold a pending restart back", async () => {

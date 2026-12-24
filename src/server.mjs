@@ -322,6 +322,9 @@ const SELFUPDATE_INTERVAL_MS = intEnv("CONDUIT_SELFUPDATE_INTERVAL_MS", 6 * 60 *
 const USE_WARM = process.env.CONDUIT_WARM !== "0";
 const WARM_MAX = intEnv("CONDUIT_WARM_MAX", 4, 1, 64);
 const WARM_IDLE_MS = intEnv("CONDUIT_WARM_IDLE_MS", 8 * 60_000, 10_000, 24 * 3600_000);
+// How long a background task keeps its warm process from being ended as idle
+// or evicted (see warm.mjs bgMaxMs). 0 = not at all.
+const WARM_BG_MAX_MS = intEnv("CONDUIT_WARM_BG_MAX_MS", 4 * 3600_000, 0, 7 * 24 * 3600_000);
 
 
 // DNS-rebinding protection: optionally restrict to expected Host headers.
@@ -489,6 +492,7 @@ const warmPool = USE_WARM
       env: process.env, envFor: (sid) => agentEnvFor(sid), systemPromptFor: (sid) => agentContextFor(sid), log, isUuid,
       maxWarm: WARM_MAX, idleMs: WARM_IDLE_MS, stallMs: CHILD_STALL_MS, startupMs: CHILD_STARTUP_MS,
       firstReplyMs: CHILD_FIRST_REPLY_MS,
+      bgMaxMs: WARM_BG_MAX_MS, onFollowUp: (info) => startFollowUpTurn(info),
     })
   : null;
 
@@ -501,7 +505,9 @@ setInterval(() => {
     // Selbst-Update startete mitten in die Arbeit hinein.
     const busy = !!(s.inflight && !s.inflight.done);
     const pending = !!(s.promptQueue && s.promptQueue.length);
-    if (now - s.lastUsed > IDLE_TTL_MS && !busy && !pending) {
+    // A turn the CLI starts after its background work reports to this entry.
+    const background = !!warmPool?.hasBackgroundWork(sid);
+    if (now - s.lastUsed > IDLE_TTL_MS && !busy && !pending && !background) {
       runtime.delete(sid);
     }
   }
@@ -1754,6 +1760,8 @@ function maybeFlushQueue(rt) {
     if (!rt.queueRetryTimer) {
       rt.queueRetryTimer = setTimeout(() => {
         rt.queueRetryTimer = null;
+        // A turn the CLI started by itself came first; its end flushes.
+        if (rt.inflight && !rt.inflight.done) return;
         maybeFlushQueue(rt);
       }, 2000);
       rt.queueRetryTimer.unref?.();
@@ -2371,6 +2379,38 @@ function spawnInflight(rt, sess, prompt, assistantId, userMessageId = null, engi
   return runInflightTurn(engineDef, rt, sess, enginePrompt, assistantId, userMessageId, model || rt.model || sess.model, { readOnly, scout: opts.scout });
 }
 
+/**
+ * A warm claude started a turn by itself, after background work it was running
+ * ended. It becomes a normal turn of the chat, only without a user message:
+ * stored, streamed, stoppable, and a new prompt queues behind it. The app
+ * learns of it through the `resumed` frame, with which it already adopts a
+ * running answer it did not ask for. Returns the pool handlers, or null when
+ * the chat cannot take it.
+ */
+function startFollowUpTurn({ sid, model, readOnly }) {
+  const owner = sessionOwner(sid);
+  const sess = owner ? getSession(sid, owner) : null;
+  if (!sess || emergency.active) return null;
+  const rt = ensureRt(sid);
+  if (rt.inflight && !rt.inflight.done) {
+    // Another engine is answering in this chat; one live answer per chat.
+    log("warn", "warm_follow_up_dropped", { sid, engine: rt.inflight.engine });
+    return null;
+  }
+  rt.lastUsed = Date.now();
+  const assistantId = newAssistantId(sid, null, null, model, CLAUDE_ENGINE.id);
+  try { setTurnOrigin(sid, assistantId, "live", readOnly ? "read_only" : "full"); } catch {}
+  recordTurnAccepted(rt, { state: "running", assistantId, userMessageId: null, engine: CLAUDE_ENGINE.id, model });
+  const handlers = spawnInflightWarm(rt, sess, null, assistantId, null, model, { readOnly, followUp: true });
+  broadcast(rt, {
+    type: "resumed", assistantMessageId: assistantId, userMessageId: null,
+    content: "", seq: 0, done: false, turnStatus: "running", error: null, queueLength: rt.promptQueue.length,
+  });
+  // Started with the app away, like a queued prompt: the same optional limit.
+  if (ORPHAN_CHILD_GRACE_MS > 0 && rt.subscribers.size === 0 && !rt.orphanKillTimer) armOrphanTimer(rt, owner, ORPHAN_CHILD_GRACE_MS);
+  return handlers;
+}
+
 // V3.0: stream the turn through the warm process pool (token-by-token, no boot).
 // On an early failure it transparently falls back to a one-shot spawn so the
 // user always gets an answer even if the warm path misbehaves.
@@ -2381,7 +2421,8 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
     assistantId, userMessageId, content: "", done: false, errorMsg: null,
     engine: CLAUDE_ENGINE.id, model: model || rt.model || sess?.model || null,
     proc: null,             // warm: the pool owns the long-lived process
-    warm: true, stopRequested: false, fellBack: false,
+    // A turn the CLI started by itself has no prompt that could be run again.
+    warm: true, stopRequested: false, fellBack: opts.followUp === true,
     readOnly: opts.readOnly === true,
     lastOutputAt: Date.now(),
     startedAt: Date.now(),
@@ -2512,9 +2553,9 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
   inflight.heartbeatTimer.unref?.();
   armStall();
 
-  log("info", "spawn_claude", { sid: rt.sid, hasResume: !!rt.claudeSessionId, len: prompt.length, warm: true, readOnly: inflight.readOnly });
+  if (!opts.followUp) log("info", "spawn_claude", { sid: rt.sid, hasResume: !!rt.claudeSessionId, len: prompt.length, warm: true, readOnly: inflight.readOnly });
 
-  warmPool.runTurn({
+  const turn = {
     // The model goes along explicitly: `sess` is the row as read before this
     // prompt stored its choice, so a switch (Opus → Fable) used to reach the
     // warm process only on the turn after.
@@ -2576,7 +2617,10 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
         finishTurn(msg, "agent_error");
       },
     },
-  });
+  };
+  // The pool already runs this one and only needs to know where it goes.
+  if (opts.followUp) return turn.handlers;
+  warmPool.runTurn(turn);
 }
 
 /**
@@ -3783,11 +3827,12 @@ function cryptoRandom() {
 }
 
 // Everything a restart would destroy: unfinished turns in every stage, queued
-// prompts and the Alexa slot (see countBusyWork).
+// prompts, background work of warm processes and the Alexa slot (see
+// countBusyWork).
 function activeTurns() {
   // A scheduled run in any stage (collect, model, deliver) counts as busy too:
   // restarting under it would leave its delivery "unknown".
-  return countBusyWork(runtime, { alexaBusy: alexaSession.busy }) + (phase4?.automations.activeCount() || 0);
+  return countBusyWork(runtime, { alexaBusy: alexaSession.busy, background: warmPool?.backgroundCount() || 0 }) + (phase4?.automations.activeCount() || 0);
 }
 
 // Pull a newer bridge from the origin and, if we got one, restart to apply it.
@@ -3810,11 +3855,12 @@ function maybeSelfUpdate() {
 }
 
 // Retention and service log rotation, hourly and once shortly after boot.
-// Sessions with a running or queued turn are skipped this round.
+// Sessions with a running or queued turn, or background work, are skipped this
+// round.
 function runHousekeeping() {
   const keep = new Set();
   for (const [sid, r] of runtime) {
-    if ((r.inflight && !r.inflight.done) || r.promptQueue?.length) keep.add(sid);
+    if ((r.inflight && !r.inflight.done) || r.promptQueue?.length || warmPool?.hasBackgroundWork(sid)) keep.add(sid);
   }
   try {
     const purged = purgeExpiredHistory(historyDb, { chatDays: HOUSEKEEPING.chatDays, auditDays: HOUSEKEEPING.auditDays, keep });
