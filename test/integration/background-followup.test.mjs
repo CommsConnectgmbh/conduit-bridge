@@ -512,3 +512,28 @@ test("own turns in every phase, ended by the end of the bridge: kept as interrup
     x.c.close();
   }
 });
+
+test("with CONDUIT_ORPHAN_GRACE_MS an own turn that was held while the app left is covered by the limit too", { skip: !POSIX, timeout: 150_000 }, async () => {
+  const GRACE = 60_000;
+  const sid = chat(98);
+  await stopBridge();
+  bridge = await startBridge({ warm: true, env: tableEnv({ CONDUIT_ORPHAN_GRACE_MS: String(GRACE) }) });
+  await logged("", "warm_replay_support", 1, "true");
+  script(sid, [...STARTS_TASK, at("Z1"), tasks(), INIT, delta("half a report"), at("never")]);
+  const c = await chatClient(sid);
+  await c.prompt("Z1");
+  await c.waitFor(isTerminal("a-Z1"), "Z1 terminal");
+  await askOther(c, "Z2");
+  const answer = await ollamaAsked();
+  go("Z1");
+  await logged(sid, "warm_follow_up_held");
+  await c.close();
+  // The other answer ends, by the limit or by itself, after the grace period.
+  await sleep(GRACE + 3_000);
+  answer();
+  await logged(sid, "warm_kill");
+  const back = await chatClient(sid);
+  const row = (await assistantRows(back, sid)).find((r) => r[1].startsWith("half a report"));
+  assert.equal(row[2], "error", "the held turn escaped the limit");
+  back.close();
+});
