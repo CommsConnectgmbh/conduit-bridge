@@ -7,7 +7,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,7 +23,7 @@ const NOT_ROOT = { ...POSIX, skip: POSIX.skip || process.getuid?.() === 0 };
 const EMAIL = "owner@example.com";
 const DAY = 24 * 60 * 60 * 1000;
 const id = (n) => `abcdabcd-${n}-4222-8333-444455556666`;
-const OLD = id("1111"), CURRENT = id("2222"), BUSY = id("3333"), ORPHAN = id("4444"), FOREIGN = id("5555");
+const OLD = id("1111"), CURRENT = id("2222"), BUSY = id("3333"), ORPHAN = id("4444"), FOREIGN = id("5555"), WORKING = id("6666"), IDLE = id("7777");
 const OVERVIEW = "00-Conduit-Uebersicht.md";
 const DELETED = "This chat was deleted.";
 
@@ -36,7 +36,7 @@ async function until(check, what, ms = 30_000) {
 
 // Ends by itself when its bridge is gone, so no test has to signal it.
 const FAKE = `#!${process.execPath}
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 if (process.argv[2] === "auth") { process.stdout.write(JSON.stringify({ loggedIn: true }) + "\\n"); process.exit(0); }
 const parent = process.ppid;
@@ -44,14 +44,33 @@ setInterval(() => { if (process.ppid !== parent) process.exit(0); }, 100).unref(
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
 const { CONDUIT_JOURNAL_FILE: journal = null, CONDUIT_CHECKPOINT_FILE: checkpoint = null, FAKE_LOG } = process.env;
 const warm = process.argv.includes("--input-format");
-out({ type: "system", subtype: "init", session_id: "11111111-2222-3333-4444-555555555555" });
+const note = (tag) => appendFileSync(FAKE_LOG, JSON.stringify({ tag, warm, journal, checkpoint }) + "\\n");
+if (process.argv.includes("--help")) { note("help"); process.stdout.write("  --replay-user-messages\\n"); process.exit(0); }
+const INIT = { type: "system", subtype: "init", session_id: "11111111-2222-3333-4444-555555555555" };
+const RESULT = { type: "result", subtype: "success", is_error: false, usage: { input_tokens: 1, output_tokens: 1 } };
+const say = (text) => out({ type: "assistant", message: { content: [{ type: "text", text }] } });
+const tasks = (...ids) => out({ type: "system", subtype: "background_tasks_changed", tasks: ids.map((id) => ({ task_id: id, run_id: id })) });
+// A turn claude starts by itself, as after background work.
+const own = (text) => { tasks(); out(INIT); say(text); };
+const save = () => writeFileSync(checkpoint, JSON.stringify({ next: "late state" }));
+out(INIT);
 function run(raw) {
-  const tag = /TAG:([A-Za-z0-9]+)/.exec(raw)?.[1];
-  appendFileSync(FAKE_LOG, JSON.stringify({ tag, warm, journal, checkpoint }) + "\\n");
-  out({ type: "assistant", message: { content: [{ type: "text", text: "answer" }] } });
-  if (!raw.includes("SCENARIO:hang")) return out({ type: "result", subtype: "success", is_error: false, usage: { input_tokens: 1, output_tokens: 1 } });
-  // Asked to stop, it saves its work once more and stays.
-  process.on("SIGTERM", () => writeFileSync(checkpoint, JSON.stringify({ next: "late state" })));
+  const scenario = /SCENARIO:([a-z]+)/.exec(raw)?.[1];
+  note(/TAG:([A-Za-z0-9]+)/.exec(raw)?.[1]);
+  if (process.argv.includes("--replay-user-messages")) out({ ...JSON.parse(raw), isReplay: true });
+  say("answer");
+  if (scenario !== "hang") out(RESULT);
+  if (scenario === "ok") return;
+  if (scenario === "background" || scenario === "own") tasks("b1");
+  if (scenario === "own") own("own report");
+  // Idle, until it goes on by itself once the test says so.
+  if (scenario === "later") setInterval(() => {
+    if (!existsSync(FAKE_LOG + ".later")) return;
+    save(); own("later report"); out({ ...RESULT, origin: { kind: "task-notification" } });
+    process.exit(0);
+  }, 50);
+  // Asked to stop, it saves its work once more, goes on talking and stays.
+  process.on("SIGTERM", () => { save(); if (scenario !== "hang") { own("late report"); out(RESULT); } });
   setInterval(() => {}, 1000);
 }
 if (warm) createInterface({ input: process.stdin }).on("line", (l) => { if (l.trim()) run(l); });
@@ -128,7 +147,7 @@ async function world() {
     const reader = new MessageReader({ maxBytes: 1e6, onMessage: (m) => frames.push(JSON.parse(Buffer.from(m))) });
     chat?.on("data", (x) => reader.push(x));
     /** Send a prompt; resolves to its first frame of one of these types. */
-    const prompt = async (tag, scenario = "ok", types = scenario === "ok" ? ["done", "error"] : ["chunk", "error"]) => {
+    const prompt = async (tag, scenario = "ok", types = scenario === "hang" ? ["chunk", "error"] : ["done", "error"]) => {
       await chat.write(encodeMessage(new TextEncoder().encode(JSON.stringify({
         type: "prompt", content: `TAG:${tag} SCENARIO:${scenario}`, userMessageId: `u-${tag}`, assistantMessageId: `a-${tag}`,
       }))));
@@ -136,9 +155,14 @@ async function world() {
       await until(() => (f = frames.find((x) => types.includes(x.type) && x.assistantMessageId === `a-${tag}`)), `${tag} ${types}`);
       return f;
     };
-    return { call, prompt, close: () => session.goaway() };
+    return { call, prompt, frames, close: () => session.goaway() };
   };
-  w.run = (tag) => readFileSync(join(dir, "runs.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.tag === tag);
+  w.runs = (tag) => readFileSync(join(dir, "runs.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.tag === tag);
+  w.run = (tag) => w.runs(tag)[0];
+  /** Did the running bridge log event `msg` (for that chat)? */
+  w.logged = (msg, sid = "") => w.text.split("\n").some((l) => l.includes(`"${msg}"`) && l.includes(sid));
+  // Asked once per start; processes from then on tell claude's own turns apart.
+  w.replayKnown = () => until(() => w.logged("warm_replay_support"), "the answer to --help");
   w.sql = (fn) => {
     const db = new DatabaseSync(join(w.dbDir, "db.sqlite"));
     try { db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON"); return fn(db); } finally { db.close(); }
@@ -176,7 +200,7 @@ after(async () => {
 });
 
 test("retention removes the files of expired chats only, with the journal on or switched off", { ...POSIX, timeout: 240_000 }, async () => {
-  const on = await world(), off = await world();
+  const on = await world(), off = await world(), warm = await world();
   for (const w of [on, off]) {
     await w.start(); // creates the database
     await w.stop();
@@ -190,13 +214,19 @@ test("retention removes the files of expired chats only, with the journal on or 
   // A chat as old as the expired one, but with an agent at work.
   const c = await on.client(BUSY);
   assert.equal((await c.prompt("B1", "hang")).type, "chunk");
-  on.sql((db) => {
+  // Two more behind warm agents: one has background work left, one is idle.
+  await warm.start({ CONDUIT_RETENTION_DAYS: "30", CONDUIT_WARM: "1" });
+  await warm.replayKnown();
+  assert.equal((await (await warm.client(WORKING)).prompt("W1", "background")).type, "done");
+  assert.equal((await (await warm.client(IDLE)).prompt("W2", "later")).type, "done");
+  await until(() => warm.logged("warm_background", WORKING), "the background work");
+  for (const [w, sid] of [[on, BUSY], [warm, WORKING], [warm, IDLE]]) w.sql((db) => {
     const t = Date.now() - 40 * DAY;
-    db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?").run(t, BUSY);
-    db.prepare("UPDATE messages SET ts = ? WHERE session_id = ?").run(t, BUSY);
+    db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?").run(t, sid);
+    db.prepare("UPDATE messages SET ts = ? WHERE session_id = ?").run(t, sid);
   });
-  const kept = [[on, CURRENT], [on, BUSY], [on, ORPHAN], [off, CURRENT], [off, ORPHAN]].map(([w, sid]) => [w, sid, w.files(sid)]);
-  for (const [, sid, files] of kept) assert.equal(Object.keys(files).length, sid === BUSY ? 1 : 4, sid);
+  const kept = [[on, CURRENT], [on, BUSY], [on, ORPHAN], [off, CURRENT], [off, ORPHAN], [warm, WORKING]].map(([w, sid]) => [w, sid, w.files(sid)]);
+  for (const [, sid, files] of kept) assert.equal(Object.keys(files).length, sid === BUSY || sid === WORKING ? 1 : 4, sid);
   const viewer = await on.client(OLD);
 
   // Housekeeping runs one minute after the start; until then nothing goes.
@@ -206,13 +236,19 @@ test("retention removes the files of expired chats only, with the journal on or 
     await until(() => Object.keys(w.files(OLD)).length === 0, "the files to go", 5_000);
     assert.ok(!w.overview().includes(OLD) && w.overview().includes(CURRENT));
   }
-  assert.deepEqual([on.chats(), off.chats()], [[CURRENT, BUSY], [CURRENT]]);
+  await until(() => !warm.chats().includes(IDLE), "housekeeping", 90_000);
+  await until(() => Object.keys(warm.files(IDLE)).length === 0, "the files to go", 5_000);
+  assert.deepEqual([on.chats(), off.chats(), warm.chats()], [[CURRENT, BUSY], [CURRENT], [WORKING]]);
   for (const [w, sid, files] of kept) assert.deepEqual(w.files(sid), files, `files of ${sid} changed`);
   // An app that still has the expired chat open cannot bring it back.
   assert.equal((await viewer.prompt("V1")).message, DELETED);
   assert.deepEqual([on.run("V1"), on.chats(), on.files(OLD)], [undefined, [CURRENT, BUSY], {}]);
-  await on.stop();
-  await off.stop();
+  // Nor can its agent, when it goes on by itself. What it saves goes with the next run.
+  writeFileSync(join(warm.dir, "runs.jsonl.later"), "");
+  await until(() => warm.logged("warm_exit", IDLE), "the idle agent to end");
+  assert.ok(!warm.logged("warm_follow_up", IDLE), "a turn started in a chat that is gone");
+  assert.deepEqual([warm.chats(), Object.keys(warm.files(IDLE))], [[WORKING], [`${IDLE}.json`]]);
+  for (const w of [on, off, warm]) await w.stop();
 });
 
 test("deleted by hand: the noted folder is cleaned, late files go too, the id stays taken for good", POSIX, async () => {
@@ -273,6 +309,34 @@ test("an agent at work: its end writes nothing, what it saves late goes with the
   await w.stop();
 });
 
+test("a warm agent with background work, or in a turn of its own: the deletion ends it, it brings nothing back", POSIX, async () => {
+  const w = await world();
+  await w.start({ CONDUIT_WARM: "1" });
+  await w.replayKnown();
+  for (const [sid, scenario] of [[OLD, "background"], [CURRENT, "own"]]) {
+    const c = await w.client(sid);
+    assert.equal((await c.prompt(`T${scenario}`, scenario)).type, "done");
+    if (scenario === "own") await until(() => c.frames.some((f) => f.type === "chunk" && f.text === "own report"), "its own turn");
+    else await until(() => w.logged("warm_background", sid), "the background work");
+    assert.deepEqual(Object.keys(w.files(sid)), [`Conduit-Journal-${sid}.md`]);
+    await until(() => existsSync(join(w.journalDir, OVERVIEW)) && w.overview().includes(sid), "the overview");
+    assert.equal((await (await w.client()).call("DELETE", `/api/sessions/${sid}`)).status, 200);
+    // It ignores the request to stop, saves and starts another turn first.
+    await until(() => w.logged("warm_exit", sid), "the agent to end", 15_000);
+    assert.deepEqual([w.chats(), Object.keys(w.files(sid))], [[], [`${sid}.json`]]);
+    assert.equal(w.logged("warm_follow_up", sid), scenario === "own", "a turn started in the deleted chat");
+    assert.ok(!w.overview().includes(sid));
+    assert.equal((await (await w.client(sid)).prompt("R1")).message, DELETED);
+  }
+  await w.stop();
+  // The first one's late file went with the second deletion.
+  assert.deepEqual([OLD, CURRENT].map((sid) => Object.keys(w.files(sid))), [[], [`${CURRENT}.json`]], "the shutdown wrote for a deleted chat");
+  assert.deepEqual(w.runs("R1"), []);
+  await w.start({ CONDUIT_WARM: "1" });
+  assert.deepEqual([w.files(OLD), w.files(CURRENT), w.chats()], [{}, {}, []]);
+  await w.stop();
+});
+
 test("files that cannot be removed are reported and go after a crash", NOT_ROOT, async () => {
   const w = await world();
   await w.start();
@@ -307,6 +371,7 @@ test("an agent gets no journal or checkpoint path from the environment of the br
     for (const on of [false, true]) {
       const tag = `E${Number(warm)}${Number(on)}`;
       await w.start({ ...outer, CONDUIT_WARM: warm ? "1" : "0", CONDUIT_JOURNAL: on ? "1" : "0" });
+      if (warm) await w.replayKnown();
       assert.equal((await (await w.client(CURRENT)).prompt(tag)).type, "done");
       const own = on ? [join(w.journalDir, `Conduit-Journal-${CURRENT}.md`), join(w.cpDir, `${CURRENT}.json`)] : [null, null];
       const r = w.run(tag);
@@ -314,4 +379,6 @@ test("an agent gets no journal or checkpoint path from the environment of the br
       await w.stop();
     }
   }
+  // Nor does the run that only asks claude for its options.
+  assert.deepEqual(w.runs("help").map((r) => [r.journal, r.checkpoint]), [[null, null], [null, null]]);
 });
