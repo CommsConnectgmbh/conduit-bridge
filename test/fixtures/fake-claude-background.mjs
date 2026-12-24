@@ -7,7 +7,9 @@
 //   "replay"        confirm the last one, as --replay-user-messages does
 //   {"wait": ms}    pause
 //   {"waitFile": p} wait until that file exists
+//   {"exit": code}  die on the spot
 //   "noPrompt"      exit with code 3 if a prompt has arrived that no step took
+// A process started with --resume runs <session id>-2.json from the folder.
 // FAKE_CLAUDE_NO_REPLAY=1 makes it a CLI that does not know
 // --replay-user-messages: absent from --help, refused as an argument. FAKE_CLAUDE_HELP_HANGS=1 makes
 // --help never return.
@@ -21,7 +23,10 @@ if (process.argv.includes("--help") && process.env.FAKE_CLAUDE_HELP_HANGS) await
 if (process.argv.includes("--help")) { process.stdout.write(`Usage: claude [options]\n  --verbose${knows ? `\n  ${REPLAY}  Re-emit user messages` : ""}\n`); process.exit(0); }
 if (process.argv.includes(REPLAY) && !knows) { process.stderr.write(`error: unknown option '${REPLAY}'\n`); process.exit(1); }
 let script = process.env.FAKE_CLAUDE_SCRIPT;
-if (statSync(script).isDirectory()) script = join(script, `${process.argv[process.argv.indexOf("--session-id") + 1]}.json`);
+if (statSync(script).isDirectory()) {
+  const arg = (n) => process.argv[process.argv.indexOf(n) + 1];
+  script = join(script, process.argv.includes("--resume") ? `${arg("--resume")}-2.json` : `${arg("--session-id")}.json`);
+}
 const steps = JSON.parse(readFileSync(script, "utf8"));
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -37,7 +42,8 @@ for (const s of steps) {
     if (process.argv.includes(REPLAY)) out({ ...last, isReplay: true });
   } else if (s === "noPrompt") {
     if (prompts.length) { process.stderr.write("a prompt arrived too early\n"); process.exit(3); }
-  } else if (s.wait) await sleep(s.wait);
+  } else if ("exit" in s) process.exit(s.exit);
+  else if (s.wait) await sleep(s.wait);
   else if (s.waitFile) { while (!existsSync(s.waitFile)) await sleep(20); }
   else out(s);
 }

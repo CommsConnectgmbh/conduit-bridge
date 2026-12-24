@@ -1585,16 +1585,6 @@ async function handleApi(req, res, u, auth) {
         scheduleOverview();
       }
       const rt = runtime.get(sid);
-      if (rt?.inflight && !rt.inflight.done) {
-        // Mark BEFORE stopping the warm proc. warmPool.stop() surfaces as
-        // onError, and the warm path's error handler retries an unstarted turn
-        // through the one-shot spawn — which would resurrect the prompt of a
-        // session the user just deleted and run it with bypassPermissions.
-        rt.inflight.stopRequested = true;
-        rt.inflight.done = true;
-      }
-      for (const inf of rt?.heldFollowUps || []) inf.stopRequested = inf.done = true;
-      if (rt?.promptQueue?.length) rt.promptQueue = [];
       // Sockets keep the runtime object in their closure. Without closing them,
       // the next prompt on an already-open socket calls ensureSession() and
       // quietly RECREATES the session that was just deleted, running on a
@@ -1606,12 +1596,24 @@ async function handleApi(req, res, u, auth) {
           try { sub.close(); } catch {}
         }
         rt.subscribers?.clear?.();
+        rt.promptQueue = [];
+        // The turns end BEFORE their processes are stopped: a stop surfaces as
+        // an error, and the warm path's error handler retries an unstarted turn
+        // through the one-shot spawn — which would resurrect the prompt of a
+        // session the user just deleted and run it with bypassPermissions.
+        const inf = rt.inflight;
+        for (const t of [inf, ...rt.heldFollowUps]) {
+          if (t?.warm) closeWarmTurn(rt, t, { error: stopMessage("session_delete"), kind: "deleted" });
+        }
+        // Escalating kill, like every other path: a claude wedged in a tool call
+        // ignores SIGTERM, and after runtime.delete() below nothing would ever
+        // come back to it — an orphaned process with bypassPermissions and no
+        // owning session.
+        if (inf?.proc) { inf.abortedByStop ||= "session_delete"; inf.proc.stop("session_delete"); }
+        rt.inflight = null;
+        // Nothing may keep the deleted chat in memory.
+        for (const k of ["orphanKillTimer", "inflightClearTimer", "queueRetryTimer"]) { clearTimeout(rt[k]); rt[k] = null; }
       }
-      // Escalating kill, like every other path: a claude wedged in a tool call
-      // ignores SIGTERM, and after runtime.delete() below nothing would ever
-      // come back to it — an orphaned process with bypassPermissions and no
-      // owning session.
-      rt?.inflight?.proc?.stop("session_delete");
       if (warmPool) warmPool.stop(sid);
       runtime.delete(sid);
       return json(res, 200, { ok: true, deleted: empty ? 1 : r.changes });
@@ -1722,6 +1724,7 @@ server.on("upgrade", (req, socket, head) => {
 //   train tunnel / app backgrounding / network handoff and still see the
 //   answer, instead of finding a SIGTERM'd truncation.
 
+let runtimeClosed = false; // set by closeRuntimeTurns: nothing starts any more
 function ensureRt(sid) {
   let rt = runtime.get(sid);
   if (!rt) {
@@ -1755,6 +1758,7 @@ function ensureRt(sid) {
 // after a turn wraps up (done or error) so a user who pinged during a running
 // turn gets their follow-up answered without having to resend it.
 function maybeFlushQueue(rt) {
+  if (rt.deleted || runtimeClosed) return;
   if (rt.inflight && !rt.inflight.done) return; // its end flushes
   if (releaseHeldFollowUps(rt)) return;
   if (!rt.promptQueue || rt.promptQueue.length === 0) return;
@@ -1841,12 +1845,12 @@ function broadcast(rt, obj) {
 function armTurnDeadline(rt, inflight, stop) {
   if (!MAX_TURN_MS) return;
   inflight.deadlineTimer = setTimeout(() => {
-    if (rt.inflight !== inflight || inflight.done) return;
+    if (inflight.done || (rt.inflight !== inflight && !inflight.held)) return;
     inflight.abortedByStall = true;   // reported as an abort, not a clean done
     inflight.deadlineHit = true;
     inflight.errorMsg = `Stopped after the hard limit of ${Math.round(MAX_TURN_MS / 60000)} minutes.`;
     log("warn", "turn_deadline_exceeded", { sid: rt.sid, ms: MAX_TURN_MS });
-    broadcast(rt, { type: "error", message: inflight.errorMsg, assistantMessageId: inflight.assistantId });
+    if (!inflight.held) broadcast(rt, { type: "error", message: inflight.errorMsg, assistantMessageId: inflight.assistantId });
     try { stop(); } catch {}
   }, MAX_TURN_MS);
   inflight.deadlineTimer.unref?.();
@@ -2475,6 +2479,52 @@ function releaseHeldFollowUps(rt) {
   return false;
 }
 
+/**
+ * The one end of a warm turn, the user's or claude's own (startFollowUpTurn),
+ * live or held, whatever ended it: a result, a watchdog, the end of its
+ * process, a stop, the deletion of the chat, the end of the bridge. Safe to
+ * call again. It releases the turn's timers, stores how it ended, tells the
+ * apps, and starts what waited behind it. After it the turn's handlers do
+ * nothing any more.
+ */
+function closeWarmTurn(rt, inflight, { error = null, kind = null, state = error ? "error" : "ok" } = {}) {
+  if (inflight.done) return;
+  inflight.done = true;
+  inflight.errorMsg = error;
+  clearWarmTimers(inflight);
+  recordTurnEnd(rt, inflight, state, { error, kind: error ? (kind || "agent_error") : null });
+  const live = rt.inflight === inflight;
+  log("info", "claude_done", { sid: rt.sid, warm: true, err: !!error, ...(live ? {} : { superseded: true }) });
+  if (rt.deleted || runtimeClosed) {
+    rt.heldFollowUps = rt.heldFollowUps.filter((t) => t !== inflight);
+    if (live) rt.inflight = null;
+    return;
+  }
+  // If this inflight was already replaced by a newer turn (it was killed as a
+  // dead-on-new-prompt and its warm process only exited afterwards), its late
+  // done/error must NOT be broadcast — the client would apply that terminal
+  // frame to whatever turn is live now and truncate it mid-answer. A held turn
+  // is announced when it is released, at the latest by the flush below.
+  if (live) {
+    if (error) broadcast(rt, { type: "error", message: error, assistantMessageId: inflight.assistantId, turnStatus: inflight.finalState });
+    else broadcast(rt, { type: "done", assistantMessageId: inflight.assistantId, turnStatus: "ok" });
+    if (rt.inflightClearTimer) clearTimeout(rt.inflightClearTimer);
+    rt.inflightClearTimer = setTimeout(() => {
+      rt.inflightClearTimer = null;
+      if (rt.inflight === inflight) rt.inflight = null;
+    }, INFLIGHT_DONE_TTL_MS);
+    rt.inflightClearTimer.unref?.();
+  }
+  maybeFlushQueue(rt);
+}
+
+function clearWarmTimers(inflight) {
+  clearTimeout(inflight.deadlineTimer);
+  clearTimeout(inflight.stallTimer);
+  clearInterval(inflight.heartbeatTimer);
+  inflight.deadlineTimer = inflight.stallTimer = inflight.heartbeatTimer = null;
+}
+
 // V3.0: stream the turn through the warm process pool (token-by-token, no boot).
 // On an early failure it transparently falls back to a one-shot spawn so the
 // user always gets an answer even if the warm path misbehaves.
@@ -2501,11 +2551,6 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
     if (rt.inflightClearTimer) { clearTimeout(rt.inflightClearTimer); rt.inflightClearTimer = null; }
   }
 
-  const clearTimers = () => {
-    if (inflight.deadlineTimer) { clearTimeout(inflight.deadlineTimer); inflight.deadlineTimer = null; }
-    if (inflight.stallTimer) { clearTimeout(inflight.stallTimer); inflight.stallTimer = null; }
-    if (inflight.heartbeatTimer) { clearInterval(inflight.heartbeatTimer); inflight.heartbeatTimer = null; }
-  };
   // Re-run the prompt through a one-shot spawn. Never next to a warm process
   // of this session: both would --resume the same conversation, and the warm
   // one may still be working on this very prompt (an early result it emitted
@@ -2516,7 +2561,7 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
   // The next warm turn respawns with --resume.
   const fallBackToOneShot = async () => {
     inflight.fellBack = true;
-    clearTimers();
+    clearWarmTimers(inflight);
     let exited = false;
     try { exited = await warmPool.retire(rt.sid); }
     catch (e) { log("error", "warm_retire_failed", { sid: rt.sid, err: String(e?.message || e).slice(0, 200) }); }
@@ -2555,8 +2600,6 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
       fallBackToOneShot();
       return;
     }
-    clearTimers();
-    inflight.done = true;
     // If we somehow still end up here with an empty content and no error, do
     // NOT persist 'ok' — that is exactly the leere-Bubble bug. Convert it to
     // a visible error so the client shows a retry state, not a dead card.
@@ -2566,32 +2609,7 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
       finalError = inflight.toolsStarted ? TURN_MESSAGES.emptyAfterTools : CLAUDE_ENGINE.messages.emptyTurn;
       finalKind = inflight.toolsStarted ? "empty_after_tools" : "empty";
     }
-    recordTurnEnd(rt, inflight, finalError ? "error" : "ok", { error: finalError, kind: finalError ? (finalKind || "agent_error") : null });
-    // If this inflight was already replaced by a newer turn (it was killed as a
-    // dead-on-new-prompt and its warm process only exited afterwards), its late
-    // done/error must NOT be broadcast — the client would apply that terminal
-    // frame to whatever turn is live now and truncate it mid-answer. Just clean
-    // up quietly and leave the current turn (and its queue) untouched. A held
-    // turn ends here too and is announced when it is released.
-    if (rt.inflight !== inflight) {
-      inflight.errorMsg = finalError || null;
-      log("info", "claude_done", { sid: rt.sid, warm: true, err: !!finalError, superseded: true });
-      return;
-    }
-    if (finalError) {
-      inflight.errorMsg = finalError;
-      broadcast(rt, { type: "error", message: finalError, assistantMessageId: inflight.assistantId, turnStatus: inflight.finalState });
-    } else {
-      broadcast(rt, { type: "done", assistantMessageId: inflight.assistantId, turnStatus: "ok" });
-    }
-    log("info", "claude_done", { sid: rt.sid, warm: true, err: !!finalError });
-    if (rt.inflightClearTimer) clearTimeout(rt.inflightClearTimer);
-    rt.inflightClearTimer = setTimeout(() => {
-      rt.inflightClearTimer = null;
-      if (rt.inflight === inflight) rt.inflight = null;
-    }, INFLIGHT_DONE_TTL_MS);
-    rt.inflightClearTimer.unref?.();
-    maybeFlushQueue(rt);
+    closeWarmTurn(rt, inflight, { error: finalError, kind: finalKind });
   };
 
   armTurnDeadline(rt, inflight, () => { inflight.stopRequested = true; warmPool.stop(rt.sid); });
@@ -2599,16 +2617,14 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
     inflight.lastOutputAt = Date.now();
     if (inflight.stallTimer) clearTimeout(inflight.stallTimer);
     inflight.stallTimer = setTimeout(() => {
-      // Superseded turns must NOT act. warmPool.stop() is keyed by sid, so a
-      // stale timer belonging to a replaced turn would kill the process the
+      // Superseded turns must NOT act. The pool is keyed by sid, so a stale
+      // timer belonging to a replaced turn would kill the process the
       // *current* turn is streaming through — cutting a healthy answer in half
-      // up to 10 minutes after the fact.
-      if (rt.inflight !== inflight) return;
-      if (!inflight.done) {
-        warmPool.stop(rt.sid);
-        log("warn", "child_killed", { sid: rt.sid, reason: "stall", warm: true });
-        finishTurn(CLAUDE_ENGINE.messages.stall, "stall");
-      }
+      // up to 10 minutes after the fact. A held turn is not superseded.
+      if (inflight.done || (rt.inflight !== inflight && !inflight.held)) return;
+      log("warn", "child_killed", { sid: rt.sid, reason: "stall", warm: true });
+      // The pool reports it back through onError once the process is gone.
+      if (!warmPool.fail(rt.sid, CLAUDE_ENGINE.messages.stall, { stall: true })) finishTurn(CLAUDE_ENGINE.messages.stall, "stall");
     }, CHILD_STALL_MS);
     inflight.stallTimer.unref?.();
   };
@@ -2624,6 +2640,9 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
 
   if (!opts.followUp) log("info", "spawn_claude", { sid: rt.sid, hasResume: !!rt.claudeSessionId, len: prompt.length, warm: true, readOnly: inflight.readOnly });
 
+  // Output of a process that is being ended may still arrive after the turn's
+  // end; it must not arm a timer or write to a deleted chat.
+  const open = (fn) => (arg) => { if (!inflight.done) fn(arg); };
   const turn = {
     // The model goes along explicitly: `sess` is the row as read before this
     // prompt stored its choice, so a switch (Opus → Fable) used to reach the
@@ -2631,18 +2650,18 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
     sid: rt.sid, sess, cwd: spawnCwd, prompt, model, readOnly: inflight.readOnly,
     handlers: {
       onSessionId: (id) => rememberConversation(CLAUDE_ENGINE, rt, id),
-      onChunk: (text) => {
+      onChunk: open((text) => {
         armStall();
         emitChunk(rt, inflight, text);
-      },
-      onToolUse: (block) => {
+      }),
+      onToolUse: open((block) => {
         armStall();
         emitActivityStart(rt, inflight, block);
-      },
-      onToolResult: (block) => { armStall(); emitActivityEnd(rt, inflight, block); },
-      onPermissionDenied: (names) => emitDeniedNotice(rt, inflight, CLAUDE_ENGINE, names),
-      onWaiting: armStall,
-      onUsageEvent: (ev) => { armStall(); applyResultUsage(rt, ev); },
+      }),
+      onToolResult: open((block) => { armStall(); emitActivityEnd(rt, inflight, block); }),
+      onPermissionDenied: open((names) => emitDeniedNotice(rt, inflight, CLAUDE_ENGINE, names)),
+      onWaiting: open(armStall),
+      onUsageEvent: open((ev) => { armStall(); applyResultUsage(rt, ev); }),
       // A result that lands while a stop (Stop, emergency stop, orphan limit
       // …) ends this process still counts as stopped, so journal and replay
       // say it was stopped (the text that arrived is kept).
@@ -2677,15 +2696,14 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
         }
         // Warm turn died before producing any output → transparently retry once
         // via the one-shot path so the user still gets an answer.
-        // The supersede guard belongs here too. Without it a late error from a
-        // turn that was already replaced set rt.inflight = null — orphaning the
-        // LIVE successor (invisible to stop, to the caps, to everything) — and
-        // then re-ran the old prompt through the one-shot path, executing its
-        // side effects a second time.
-        if (rt.inflight !== inflight) { clearTimers(); return; }
+        // Only for the live turn. A late error from a turn that was already
+        // replaced set rt.inflight = null — orphaning the LIVE successor
+        // (invisible to stop, to the caps, to everything) — and then re-ran the
+        // old prompt through the one-shot path, executing its side effects a
+        // second time. A turn that is not live just ends.
         // Same rule as the empty-turn fallback: once a tool has started, the
         // prompt is never run a second time.
-        if (inflight.content === "" && !inflight.done && !inflight.fellBack && !inflight.toolsStarted) {
+        if (rt.inflight === inflight && inflight.content === "" && !inflight.done && !inflight.fellBack && !inflight.toolsStarted) {
           log("warn", "warm_fallback_oneshot", { sid: rt.sid, reason: String(msg).slice(0, 120) });
           fallBackToOneShot();
           return;
@@ -3092,6 +3110,7 @@ function runInflightTurn(engine, rt, sess, prompt, assistantId, userMessageId = 
       if (inflight.stderrBuf.length > 4000) inflight.stderrBuf = inflight.stderrBuf.slice(-4000);
     },
     onClose: (code, signal, tail) => {
+      if (inflight.deadlineTimer) { clearTimeout(inflight.deadlineTimer); inflight.deadlineTimer = null; }
       if (inflight.stallTimer) { clearTimeout(inflight.stallTimer); inflight.stallTimer = null; }
       if (inflight.startupTimer) { clearTimeout(inflight.startupTimer); inflight.startupTimer = null; }
       if (inflight.heartbeatTimer) { clearInterval(inflight.heartbeatTimer); inflight.heartbeatTimer = null; }
@@ -3981,7 +4000,6 @@ function killAllInflightChildren() {
  * queued one never started. The startup sweep catches the cases that never
  * reach here (SIGKILL, power loss).
  */
-let runtimeClosed = false;
 function closeRuntimeTurns(kind) {
   if (runtimeClosed) return;
   runtimeClosed = true;
@@ -3989,8 +4007,10 @@ function closeRuntimeTurns(kind) {
     try {
       for (const inf of [rt.inflight, ...(rt.heldFollowUps || [])]) {
         if (!inf || inf.done) continue;
+        const end = { error: TURN_MESSAGES.interrupted, kind };
+        if (inf.warm) closeWarmTurn(rt, inf, { ...end, state: "interrupted" });
         // Not marked done: the kill below still has to reach its process.
-        recordTurnEnd(rt, inf, "interrupted", { error: TURN_MESSAGES.interrupted, kind });
+        else recordTurnEnd(rt, inf, "interrupted", end);
       }
       for (const q of rt.promptQueue || []) {
         recordTurnEnd(rt, { assistantId: q.assistantId, userMessageId: q.userMessageId, engine: q.engine, model: q.model, content: "" },

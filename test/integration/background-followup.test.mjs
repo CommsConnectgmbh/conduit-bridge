@@ -4,7 +4,8 @@
 //     sent meanwhile queues behind it instead of ending up inside it;
 //   - Stop ends it like any other turn, and nothing is run a second time;
 //   - while another engine answers in the chat it is held and shown afterwards;
-//   - a prompt sent before its first output waits for it.
+//   - a prompt sent before its first output waits for it;
+//   - however it ends, nothing of it stays behind (the table at the end).
 // POSIX only: the stand-in CLI is a shebang script.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -26,13 +27,15 @@ const SID = "abcdabcd-1111-4222-8333-444455557777";
 const EMAIL = "owner@example.com";
 const FAKE = fileURLToPath(new URL("../fixtures/fake-claude-background.mjs", import.meta.url));
 
+const PROBE = new URL("../fixtures/probe-bridge.mjs", import.meta.url).href;
+
 let dir, bridge = null, bridgeKey, device, pairPort, port;
 const freePort = () => new Promise((res) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)); }); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function startBridge({ warm, env = {} }) {
   const logs = { text: "" };
-  const proc = spawn(process.execPath, [fileURLToPath(new URL("../../src/server.mjs", import.meta.url))], {
+  const proc = spawn(process.execPath, ["--expose-gc", "--import", PROBE, fileURLToPath(new URL("../../src/server.mjs", import.meta.url))], {
     env: {
       PATH: process.env.PATH, HOME: join(dir, "home"), BRIDGE_PORT: String(port), PAIR_PORT: String(pairPort),
       PAIR_PUBLIC_HOST: HOST, PAIR_OWNER_EMAIL: EMAIL, DB_DIR: join(dir, "db"), LOG_DIR: join(dir, "logs"),
@@ -145,7 +148,10 @@ let ollama, ollamaUrl, ollamaAnswer = null;
 async function ollamaAsked() {
   for (let i = 0; !ollamaAnswer; i++) { if (i > 400) throw new Error("the other engine was not asked"); await sleep(25); }
   const res = ollamaAnswer; ollamaAnswer = null;
-  return () => res.end(JSON.stringify({ message: { content: "local answer" }, done: true }) + "\n");
+  // It is at work until then, so the bridge's stall watchdog leaves it alone.
+  const beat = setInterval(() => res.write("\n"), 300);
+  res.on("close", () => clearInterval(beat));
+  return () => { clearInterval(beat); res.end(JSON.stringify({ message: { content: "local answer" }, done: true }) + "\n"); };
 }
 const askOther = (c, n) => c.send({ type: "prompt", content: `prompt ${n}`, userMessageId: `u-${n}`, assistantMessageId: `a-${n}`, engine: "ollama", model: "fake" });
 
@@ -360,4 +366,149 @@ test("a claude without --replay-user-messages stays on the warm path", { skip: !
   assert.equal(bridge.logs.text.split("\n").filter((l) => l.includes("warm_spawn") && l.includes(sid)).length, 1);
   assert.ok(!bridge.logs.text.includes("warm_fallback_oneshot"));
   c.close();
+});
+
+/** What the bridge still holds, see fixtures/probe-bridge.mjs. */
+async function probe() {
+  const lines = () => bridge.logs.text.split("\n").slice(0, -1).filter((l) => l.startsWith("PROBE "));
+  const n = lines().length;
+  bridge.proc.kill("SIGUSR2");
+  for (let i = 0; lines().length === n; i++) { if (i > 400) throw new Error("no answer from the probe"); await sleep(25); }
+  return JSON.parse(lines().at(-1).slice(6));
+}
+async function settled(pred, what) {
+  let last;
+  for (let i = 0; i < 60; i++) { last = await probe(); if (pred(last)) return; await sleep(100); }
+  assert.fail(`${what}: ${JSON.stringify(last)}`);
+}
+
+// Every way claude's own turn can end, times what the chat is doing:
+//   direct  it is the running answer
+//   held    another engine is answering
+//   silent  it has not shown anything yet
+// each with and without a prompt that waits.
+const ENDS = {
+  result: { status: "ok" },
+  crash: { status: "error" },
+  stall: { status: "error" },
+  stop: { status: "error" },
+  delete: {},
+  shutdown: { status: "interrupted" },
+};
+const PHASES = ["direct", "held", "silent"];
+
+/** Bring a new chat into `phase`, optionally with a prompt waiting. */
+async function enter(sid, phase, end, prompt) {
+  const init = { ...INIT, session_id: sid };
+  const next = [init, "prompt", "replay", delta("next answer"), RESULT];
+  script(sid, [init, "prompt", "replay", tasks("b1"), delta("started"), RESULT, at(`${sid}-own`), tasks(), init, tasks("x"), tasks(),
+    ...(phase === "silent" ? [] : [delta("half a report")]), at(`${sid}-end`),
+    ...(end === "crash" ? [{ exit: 1 }] : end === "result" ? [QUEUED_RESULT, "prompt", init, "replay", delta("next answer"), RESULT] : []), at("never")]);
+  script(`${sid}-2`, [...next, at("never")]);
+  const c = await chatClient(sid), n = Number(sid.slice(-6)); // message ids are unique across chats
+  await c.prompt(`P${n}`);
+  await c.waitFor(isTerminal(`a-P${n}`), "the first answer");
+  let answer = null;
+  if (phase === "held") { await askOther(c, `O${n}`); answer = await ollamaAsked(); }
+  go(`${sid}-own`);
+  if (phase === "direct") await c.waitFor((f) => f.type === "chunk" && f.text === "half a report", "the own turn");
+  else if (phase === "held") await logged(sid, "warm_follow_up_held");
+  else await logged(sid, "warm_background", 4);
+  if (prompt) {
+    await c.send({ type: "prompt", content: "next", userMessageId: `u-Q${n}`, assistantMessageId: `a-Q${n}`, engine: "claude" });
+    await c.waitFor((f) => f.type === "queued" && f.assistantMessageId === `a-Q${n}`, "the prompt to wait");
+  }
+  return { sid, n, c, phase, end, prompt, answer };
+}
+
+/** The rows of the chat: the own turn, and the prompt that waited. */
+async function checkRows(x, promptStatus) {
+  const rows = await assistantRows(x.c, x.sid);
+  const own = rows.filter((r) => !/^a-[POQ]/.test(r[0])).map((r) => r.slice(1));
+  assert.deepEqual(own, x.phase === "silent" ? [] : [["half a report", ENDS[x.end].status]]);
+  if (x.prompt) assert.deepEqual(rows.find((r) => r[0] === `a-Q${x.n}`).slice(1), [promptStatus === "ok" ? "next answer" : "", promptStatus]);
+}
+
+const tableEnv = (env = {}) => ({ FAKE_CLAUDE_SCRIPT: dir, OLLAMA_HOST: ollamaUrl, CONDUIT_WARM_MAX: "32", CONDUIT_MAX_TURN_MS: "3000000", ...env });
+let chatNo = 100;
+for (const ends of [["result", "crash", "stop", "delete"], ["stall"]]) {
+  test(`table: start the bridge for ${ends}`, { skip: !POSIX, timeout: 60_000 }, async () => {
+    await stopBridge();
+    bridge = await startBridge({ warm: true, env: tableEnv(ends[0] === "stall" ? { CONDUIT_TURN_STALL_MS: "2500" } : {}) });
+    await logged("", "warm_replay_support", 1, "true");
+  });
+  for (const end of ends) for (const phase of PHASES) for (const prompt of [false, true]) {
+    test(`own turn ${phase}, ${prompt ? "a prompt waits" : "no prompt"}, ended by ${end}: nothing stays behind`, { skip: !POSIX, timeout: 60_000 }, async () => {
+      const sid = chat(++chatNo).slice(0, 24) + String(chatNo).padStart(12, "0");
+      const before = (await probe()).timers.length;
+      const x = await enter(sid, phase, end, prompt);
+      const { c } = x;
+      if (end === "delete") {
+        assert.equal((await c.call("DELETE", `/api/sessions/${sid}`)).body.ok, true);
+        await settled((p) => !p.chats[sid] && !p.procs[sid] && p.timers.length <= before, "the deleted chat is gone from memory");
+        assert.ok(!bridge.logs.text.split("\n").some((l) => l.includes(sid) && (l.includes("queue_flush_start") || l.includes("warm_fallback"))), "nothing starts for it");
+        c.close();
+        return;
+      }
+      if (end === "stop") await c.send({ type: "stop", scope: "background" });
+      else go(`${sid}-end`);
+      if (phase === "held") {
+        await logged(sid, "claude_done", 2);
+        assert.equal(c.frames.filter((f) => f.type === "resumed").length, 0, "still held");
+        x.answer();
+        const own = await c.waitFor((f) => f.type === "resumed", "the held turn");
+        assert.deepEqual([own.done, own.content], [true, "half a report"]);
+        await c.waitFor(isTerminal(own.assistantMessageId), "its end");
+      }
+      // Stop on the running answer also drops what waits behind it, as always.
+      const dropped = end === "stop" && phase === "direct";
+      if (prompt && !dropped) assert.equal((await c.waitFor(isTerminal(`a-Q${x.n}`), "the prompt that waited")).type, "done");
+      if (phase === "direct") {
+        const own = c.frames.find((f) => f.type === "resumed").assistantMessageId;
+        assert.equal((await c.waitFor(isTerminal(own), "the own turn's end")).type, end === "result" ? "done" : "error");
+      }
+      await settled((p) => p.timers.length <= before && !p.procs[sid] && p.chats[sid].every((r) => !r.live && !r.held && !r.queue), "timers, processes and the chat are free");
+      await checkRows(x, dropped ? "not_started" : "ok");
+      c.close();
+    });
+  }
+}
+
+for (const end of ["stall", "crash"]) {
+  test(`a prompt claude had not taken yet when its own turn ended by ${end} is run once more, and both end`, { skip: !POSIX, timeout: 60_000 }, async () => {
+    const n = ++chatNo, sid = chat(10).slice(0, 24) + String(n).padStart(12, "0"), init = { ...INIT, session_id: sid };
+    script(sid, [init, "prompt", "replay", tasks("b1"), delta("started"), RESULT, "prompt", tasks(), init,
+      { type: "stream_event", event: { type: "message_start" }, parent_tool_use_id: null }, delta("half a report"), end === "crash" ? { exit: 1 } : at("never")]);
+    script(`${sid}-2`, [init, { type: "assistant", message: { content: [{ type: "text", text: "the answer" }] } }, RESULT, { exit: 0 }]); // the one-shot run
+    const c = await chatClient(sid);
+    await c.prompt(`P${n}`);
+    await c.waitFor(isTerminal(`a-P${n}`), "the first answer");
+    await c.prompt(`Q${n}`);
+    assert.equal((await c.waitFor(isTerminal(`a-Q${n}`), "the prompt")).type, "done");
+    const own = await c.waitFor((f) => f.type === "resumed", "claude's own turn");
+    assert.deepEqual([own.content, own.done, own.turnStatus], ["half a report", true, "error"]);
+    assert.deepEqual((await assistantRows(c, sid)).map((r) => r.slice(1)).sort(), [["half a report", "error"], ["started", "ok"], ["the answer", "ok"]]);
+    await settled((p) => !p.procs[sid] && p.chats[sid].every((r) => !r.live && !r.held && !r.queue), "the chat is free");
+    assert.equal(bridge.logs.text.split("\n").filter((l) => l.includes("warm_fallback_oneshot") && l.includes(sid)).length, 1);
+    c.close();
+  });
+}
+
+test("own turns in every phase, ended by the end of the bridge: kept as interrupted, prompts as not started", { skip: !POSIX, timeout: 60_000 }, async () => {
+  await stopBridge();
+  bridge = await startBridge({ warm: true, env: tableEnv() });
+  await logged("", "warm_replay_support", 1, "true");
+  const open = [];
+  for (const phase of PHASES) for (const prompt of [false, true]) {
+    open.push(await enter(chat(10).slice(0, 24) + String(++chatNo).padStart(12, "0"), phase, "shutdown", prompt));
+  }
+  const { logs } = bridge;
+  await stopBridge();
+  assert.ok(!logs.text.includes("queue_flush_start"), "nothing starts while it goes down");
+  bridge = await startBridge({ warm: true, env: tableEnv() });
+  for (const x of open) {
+    x.c = await chatClient(x.sid);
+    await checkRows(x, "not_started");
+    x.c.close();
+  }
 });
