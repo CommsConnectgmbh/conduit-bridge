@@ -493,6 +493,7 @@ const warmPool = USE_WARM
       maxWarm: WARM_MAX, idleMs: WARM_IDLE_MS, stallMs: CHILD_STALL_MS, startupMs: CHILD_STARTUP_MS,
       firstReplyMs: CHILD_FIRST_REPLY_MS,
       bgMaxMs: WARM_BG_MAX_MS, onFollowUp: (info) => startFollowUpTurn(info),
+      onOwnTurnEnd: ({ sid }) => { const rt = runtime.get(sid); if (rt) maybeFlushQueue(rt); },
     })
   : null;
 
@@ -1592,6 +1593,7 @@ async function handleApi(req, res, u, auth) {
         rt.inflight.stopRequested = true;
         rt.inflight.done = true;
       }
+      for (const inf of rt?.heldFollowUps || []) inf.stopRequested = inf.done = true;
       if (rt?.promptQueue?.length) rt.promptQueue = [];
       // Sockets keep the runtime object in their closure. Without closing them,
       // the next prompt on an already-open socket calls ensureSession() and
@@ -1734,6 +1736,7 @@ function ensureRt(sid) {
       subscribers: new Set(),
       inflight: null,         // { assistantId, content, done, child, ... }
       promptQueue: [],        // pending {content, userMessageId, assistantId, sess, engine, model} while inflight runs
+      heldFollowUps: [],      // turns of claude's own that wait for inflight's end (startFollowUpTurn)
       orphanKillTimer: null,
       inflightClearTimer: null,
       usageSessionId: null,
@@ -1743,6 +1746,7 @@ function ensureRt(sid) {
   } else {
     rt.subscribers ||= new Set();
     rt.promptQueue ||= [];
+    rt.heldFollowUps ||= [];
   }
   return rt;
 }
@@ -1751,7 +1755,11 @@ function ensureRt(sid) {
 // after a turn wraps up (done or error) so a user who pinged during a running
 // turn gets their follow-up answered without having to resend it.
 function maybeFlushQueue(rt) {
+  if (rt.inflight && !rt.inflight.done) return; // its end flushes
+  if (releaseHeldFollowUps(rt)) return;
   if (!rt.promptQueue || rt.promptQueue.length === 0) return;
+  // Claude is in a turn of its own that showed nothing yet: it comes first.
+  if (inOwnTurn(rt, rt.promptQueue[0].engine)) return;
   // Check capacity BEFORE shifting. Previously the item was removed, announced
   // as started and then dropped on the floor by the capacity check inside
   // spawnInflight — the user's message stayed in history with a permanently
@@ -1760,8 +1768,6 @@ function maybeFlushQueue(rt) {
     if (!rt.queueRetryTimer) {
       rt.queueRetryTimer = setTimeout(() => {
         rt.queueRetryTimer = null;
-        // A turn the CLI started by itself came first; its end flushes.
-        if (rt.inflight && !rt.inflight.done) return;
         maybeFlushQueue(rt);
       }, 2000);
       rt.queueRetryTimer.unref?.();
@@ -1856,6 +1862,21 @@ function killChildHard(child, label) {
     }
   }, 5000);
   t.unref?.();
+}
+
+/**
+ * `stop` with scope "background": end what claude still does in this chat after
+ * its answer. A plain `stop` never does that. It carries no turn id, and an app
+ * offers its Stop button only while an answer is running, so a plain `stop`
+ * that finds none was meant for the answer that ended while it was on its way.
+ * No delay tells the two apart reliably (a phone may deliver it much later);
+ * the sender has to say what it means.
+ */
+function stopBackgroundWork(rt) {
+  if (rt.inflight?.warm && !rt.inflight.done) return killInflight(rt, "client_stop"); // same process
+  if (!warmPool?.isWorking(rt.sid)) return;
+  warmPool.stop(rt.sid);
+  log("warn", "background_stopped", { sid: rt.sid });
 }
 
 function killInflight(rt, reason) {
@@ -1981,7 +2002,7 @@ function emitActivityStart(rt, inflight, block) {
   // Recorded BEFORE the broadcast: the row id is what a client needs to ask for
   // this step's detail, and a live step should be as inspectable as a stored one.
   const stepId = recordAuditStart(rt.sid, inflight.assistantId, block?.id, block?.name || "tool", summary, input);
-  broadcast(rt, {
+  if (!inflight.held) broadcast(rt, {
     type: "activity", phase: "start",
     assistantMessageId: inflight.assistantId,
     id,
@@ -1996,7 +2017,7 @@ function emitActivityEnd(rt, inflight, block) {
   const durationMs = startedAt ? Date.now() - startedAt : null;
   if (id && inflight.activeTools) inflight.activeTools.delete(id);
   const out = AUDIT_DETAIL ? capForAudit(toolResultText(block), AUDIT_OUTPUT_CAP) : { text: null, bytes: 0 };
-  broadcast(rt, {
+  if (!inflight.held) broadcast(rt, {
     type: "activity", phase: "end",
     assistantMessageId: inflight.assistantId,
     id,
@@ -2011,6 +2032,12 @@ function emitActivityEnd(rt, inflight, block) {
   if (journal.enabled) { try { if (journal.ingestCheckpoint(rt.sid, { assistantId: inflight.assistantId })) scheduleOverview(); } catch {} }
 }
 
+// How much text a turn may collect while it waits for another one's end
+// (startFollowUpTurn). It is delivered in one frame, and the apps take frames
+// of at most 2 MB.
+const HELD_MAX_CHARS = 500_000;
+const HELD_CUT_NOTICE = "\n\n[Cut here: this answer grew too long while another one was running in this chat.]";
+
 // Delta/snapshot guard: Claude CLI can emit either real deltas or cumulative
 // snapshots depending on flags/mode. If the incoming text starts with what we
 // already have, treat it as a snapshot and only emit the tail. Also assigns a
@@ -2022,9 +2049,14 @@ function emitChunk(rt, inflight, text) {
     delta = delta.slice(inflight.content.length);
   }
   if (!delta) return;
+  if (inflight.held && inflight.content.length + delta.length > HELD_MAX_CHARS) {
+    if (inflight.cut) return;
+    inflight.cut = true;
+    delta = delta.slice(0, HELD_MAX_CHARS - inflight.content.length) + HELD_CUT_NOTICE;
+  }
   inflight.content += delta;
   inflight.seq = (inflight.seq || 0) + 1;
-  broadcast(rt, {
+  if (!inflight.held) broadcast(rt, {
     type: "chunk",
     text: delta,
     seq: inflight.seq,
@@ -2090,6 +2122,7 @@ const TURN_MESSAGES = {
   unknown: "The outcome of this answer is unknown. It was not repeated automatically. Check the result, then send it again if needed.",
   noRecord: "This message reached the bridge before, but no answer was recorded. It was not run again. Check the current result and saved work log before continuing.",
   emptyAfterTools: "The agent ran tools but sent no text. It was not repeated automatically, because those tools may have had effects.",
+  absorbed: "Claude took your next message into this run. Its reply to that message covers both.",
   signal: "The agent process was ended from outside before it finished. The answer is incomplete and was not repeated automatically.",
   legacy: "This answer was stored by an older bridge version that did not record how it ended. It was not run again.",
 };
@@ -2379,6 +2412,11 @@ function spawnInflight(rt, sess, prompt, assistantId, userMessageId = null, engi
   return runInflightTurn(engineDef, rt, sess, enginePrompt, assistantId, userMessageId, model || rt.model || sess.model, { readOnly, scout: opts.scout });
 }
 
+/** Claude runs a turn of its own here, so a prompt for `engine` has to wait. */
+function inOwnTurn(rt, engine) {
+  return !!warmPool?.ownTurn(rt.sid) && !!resolveEngine(engine || DEFAULT_ENGINE_ID).usesWarmPool;
+}
+
 /**
  * A warm claude started a turn by itself, after background work it was running
  * ended. It becomes a normal turn of the chat, only without a user message:
@@ -2386,29 +2424,55 @@ function spawnInflight(rt, sess, prompt, assistantId, userMessageId = null, engi
  * learns of it through the `resumed` frame, with which it already adopts a
  * running answer it did not ask for. Returns the pool handlers, or null when
  * the chat cannot take it.
+ *
+ * There is one live answer per chat. While another one runs (another engine, or
+ * a prompt this claude has not taken yet) the turn is held: stored as it comes,
+ * but shown only when the other one is over (releaseHeldFollowUps).
  */
 function startFollowUpTurn({ sid, model, readOnly }) {
   const owner = sessionOwner(sid);
   const sess = owner ? getSession(sid, owner) : null;
   if (!sess || emergency.active) return null;
   const rt = ensureRt(sid);
-  if (rt.inflight && !rt.inflight.done) {
-    // Another engine is answering in this chat; one live answer per chat.
-    log("warn", "warm_follow_up_dropped", { sid, engine: rt.inflight.engine });
-    return null;
-  }
+  const held = !!rt.inflight && !rt.inflight.done;
   rt.lastUsed = Date.now();
   const assistantId = newAssistantId(sid, null, null, model, CLAUDE_ENGINE.id);
   try { setTurnOrigin(sid, assistantId, "live", readOnly ? "read_only" : "full"); } catch {}
   recordTurnAccepted(rt, { state: "running", assistantId, userMessageId: null, engine: CLAUDE_ENGINE.id, model });
-  const handlers = spawnInflightWarm(rt, sess, null, assistantId, null, model, { readOnly, followUp: true });
-  broadcast(rt, {
-    type: "resumed", assistantMessageId: assistantId, userMessageId: null,
-    content: "", seq: 0, done: false, turnStatus: "running", error: null, queueLength: rt.promptQueue.length,
-  });
+  const handlers = spawnInflightWarm(rt, sess, null, assistantId, null, model, { readOnly, followUp: true, held });
+  if (held) log("info", "warm_follow_up_held", { sid, engine: rt.inflight.engine });
+  else announceTurn(rt, rt.inflight);
   // Started with the app away, like a queued prompt: the same optional limit.
   if (ORPHAN_CHILD_GRACE_MS > 0 && rt.subscribers.size === 0 && !rt.orphanKillTimer) armOrphanTimer(rt, owner, ORPHAN_CHILD_GRACE_MS);
   return handlers;
+}
+
+/** Hand the apps a turn they did not ask for, running or already over. */
+function announceTurn(rt, inf) {
+  const turnStatus = turnStateOf(inf);
+  broadcast(rt, {
+    type: "resumed", assistantMessageId: inf.assistantId, userMessageId: null,
+    content: inf.content, seq: inf.seq, done: inf.done, turnStatus,
+    error: inf.done ? inf.errorMsg : null, queueLength: rt.promptQueue.length,
+  });
+  if (!inf.done) return;
+  if (inf.errorMsg) broadcast(rt, { type: "error", message: inf.errorMsg, assistantMessageId: inf.assistantId, turnStatus });
+  else broadcast(rt, { type: "done", assistantMessageId: inf.assistantId, turnStatus });
+}
+
+/** Show the held turns in order. True if one still runs: it is live now. */
+function releaseHeldFollowUps(rt) {
+  while (rt.heldFollowUps?.length) {
+    const inf = rt.heldFollowUps.shift();
+    inf.held = false;
+    if (!inf.done) {
+      if (rt.inflightClearTimer) { clearTimeout(rt.inflightClearTimer); rt.inflightClearTimer = null; }
+      rt.inflight = inf;
+    }
+    announceTurn(rt, inf);
+    if (!inf.done) return true;
+  }
+  return false;
 }
 
 // V3.0: stream the turn through the warm process pool (token-by-token, no boot).
@@ -2424,14 +2488,18 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
     // A turn the CLI started by itself has no prompt that could be run again.
     warm: true, stopRequested: false, fellBack: opts.followUp === true,
     readOnly: opts.readOnly === true,
+    held: opts.held === true,   // see startFollowUpTurn
     lastOutputAt: Date.now(),
     startedAt: Date.now(),
     seq: 0,
     activeTools: new Map(),
     stallTimer: null, heartbeatTimer: null,
   };
-  rt.inflight = inflight;
-  if (rt.inflightClearTimer) { clearTimeout(rt.inflightClearTimer); rt.inflightClearTimer = null; }
+  if (inflight.held) rt.heldFollowUps.push(inflight);
+  else {
+    rt.inflight = inflight;
+    if (rt.inflightClearTimer) { clearTimeout(rt.inflightClearTimer); rt.inflightClearTimer = null; }
+  }
 
   const clearTimers = () => {
     if (inflight.deadlineTimer) { clearTimeout(inflight.deadlineTimer); inflight.deadlineTimer = null; }
@@ -2503,7 +2571,8 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
     // dead-on-new-prompt and its warm process only exited afterwards), its late
     // done/error must NOT be broadcast — the client would apply that terminal
     // frame to whatever turn is live now and truncate it mid-answer. Just clean
-    // up quietly and leave the current turn (and its queue) untouched.
+    // up quietly and leave the current turn (and its queue) untouched. A held
+    // turn ends here too and is announced when it is released.
     if (rt.inflight !== inflight) {
       inflight.errorMsg = finalError || null;
       log("info", "claude_done", { sid: rt.sid, warm: true, err: !!finalError, superseded: true });
@@ -2544,7 +2613,7 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
     inflight.stallTimer.unref?.();
   };
   inflight.heartbeatTimer = setInterval(() => {
-    if (inflight.done) return;
+    if (inflight.done || inflight.held) return;
     const silentMs = Date.now() - inflight.lastOutputAt;
     if (silentMs >= CHILD_HEARTBEAT_MIN_SILENCE_MS) {
       broadcast(rt, buildHeartbeat(inflight, silentMs, /*warm*/ true));
@@ -2572,16 +2641,23 @@ function spawnInflightWarm(rt, sess, prompt, assistantId, userMessageId = null, 
       },
       onToolResult: (block) => { armStall(); emitActivityEnd(rt, inflight, block); },
       onPermissionDenied: (names) => emitDeniedNotice(rt, inflight, CLAUDE_ENGINE, names),
+      onWaiting: armStall,
       onUsageEvent: (ev) => { armStall(); applyResultUsage(rt, ev); },
       // A result that lands while a stop (Stop, emergency stop, orphan limit
       // …) ends this process still counts as stopped, so journal and replay
       // say it was stopped (the text that arrived is kept).
-      onDone: () => (inflight.deadlineHit
-        ? finishTurn(inflight.errorMsg, "deadline")
-        : inflight.abortedByStop
-          ? finishTurn(stopMessage(inflight.abortedByStop), stopKind(inflight.abortedByStop))
-          : finishTurn(null)),
+      onDone: (info) => {
+        if (inflight.deadlineHit) return finishTurn(inflight.errorMsg, "deadline");
+        if (inflight.abortedByStop) return finishTurn(stopMessage(inflight.abortedByStop), stopKind(inflight.abortedByStop));
+        if (info?.absorbed && !inflight.content) emitChunk(rt, inflight, TURN_MESSAGES.absorbed);
+        finishTurn(null);
+      },
       onError: (msg, info) => {
+        // A held turn, or background work, stopped along with its process.
+        if (!inflight.stopRequested && (info?.reason === "stop" || (info?.reason === "shutdown" && emergency.active))) {
+          inflight.stopRequested = true;
+          inflight.abortedByStop = rt.inflight?.abortedByStop || (emergency.active ? "emergency" : "client_stop");
+        }
         if (inflight.stopRequested) {
           // Every stop is reported as one. Passing null for anything but a
           // user stop recorded an interrupted turn (deadline, superseded,
@@ -3369,7 +3445,8 @@ function handleSocket(ws) {
     }
 
     if (msg.type === "stop") {
-      killInflight(rt, "client_stop");
+      if (msg.scope === "background") stopBackgroundWork(rt);
+      else killInflight(rt, "client_stop");
       return;
     }
 
@@ -3479,15 +3556,17 @@ function handleSocket(ws) {
         return;
       }
 
-      if (rt.inflight && !rt.inflight.done) {
-        const warmDead  = rt.inflight.warm  && warmPool && !warmPool.has(rt.sid);
+      const live = !!rt.inflight && !rt.inflight.done;
+      // Also behind a turn claude started by itself and shows nothing of yet.
+      if (live || inOwnTurn(rt, msg.engine || rt.engine)) {
+        const warmDead  = live && rt.inflight.warm  && warmPool && !warmPool.has(rt.sid);
         // `child.killed` only reflects a signal *we* sent, so a crashed or
         // naturally exited child read as alive and the new prompt was queued
         // behind a corpse. exitCode/signalCode cover the real exit — beim
         // HTTP-Transport ist es die beendete Antwort. Beides beantwortet
         // isDead().
-        const p = rt.inflight.proc;
-        const childDead = !rt.inflight.warm && (!p || p.isDead());
+        const p = rt.inflight?.proc;
+        const childDead = live && !rt.inflight.warm && (!p || p.isDead());
         if (warmDead || childDead) {
           log("warn", "replacing_dead_inflight_on_new_prompt", { sid, warmDead, childDead });
           killInflight(rt, "dead_on_new_prompt");
@@ -3908,8 +3987,8 @@ function closeRuntimeTurns(kind) {
   runtimeClosed = true;
   for (const rt of runtime.values()) {
     try {
-      const inf = rt.inflight;
-      if (inf && !inf.done) {
+      for (const inf of [rt.inflight, ...(rt.heldFollowUps || [])]) {
+        if (!inf || inf.done) continue;
         // Not marked done: the kill below still has to reach its process.
         recordTurnEnd(rt, inf, "interrupted", { error: TURN_MESSAGES.interrupted, kind });
       }

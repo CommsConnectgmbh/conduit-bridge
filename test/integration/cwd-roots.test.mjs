@@ -27,6 +27,7 @@ before(async () => {
   const fake = join(dir, "fake-claude.mjs");
   writeFileSync(fake, `#!${process.execPath}
 import { appendFileSync } from "node:fs";
+if (process.argv.includes("--help")) process.exit(0);
 if (process.argv[2] === "auth") { process.stdout.write(JSON.stringify({ loggedIn: true }) + "\\n"); process.exit(0); }
 appendFileSync(${JSON.stringify(join(dir, "cwds.txt"))}, process.cwd() + "\\n");
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
