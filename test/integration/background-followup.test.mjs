@@ -2,7 +2,9 @@
 // bridge with a stand-in claude (events as recorded from claude 2.1.354):
 //   - it reaches an open chat as a running answer, is stored, and the prompt
 //     sent meanwhile queues behind it instead of ending up inside it;
-//   - Stop ends it like any other turn, and nothing is run a second time.
+//   - Stop ends it like any other turn, and nothing is run a second time;
+//   - while another engine answers in the chat it is held and shown afterwards;
+//   - a prompt sent before its first output waits for it.
 // POSIX only: the stand-in CLI is a shebang script.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -11,6 +13,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import http from "node:http";
 import net from "node:net";
 import WebSocket from "ws";
 import { generateKeyPair } from "../../src/e2e-noise.mjs";
@@ -100,6 +103,17 @@ async function client({ pair = null, sid = SID } = {}) {
   return { session, call, send, frames, waitFor, prompt, close: () => session.goaway() };
 }
 
+let owner = null; // the first client pairs, the others reuse its device
+async function chatClient(sid) {
+  if (owner) return client({ sid });
+  const j = await (await fetch(`http://127.0.0.1:${pairPort}/api/pair/new`, { method: "POST" })).json();
+  const p = JSON.parse(Buffer.from(new URL(j.url).hash.slice(1), "base64url").toString());
+  bridgeKey = Uint8Array.from(Buffer.from(p.k, "base64url"));
+  device = await generateKeyPair();
+  owner = true;
+  return client({ sid, pair: { codeId: Uint8Array.from(Buffer.from(p.i, "base64url")), psk: Uint8Array.from(Buffer.from(p.p, "base64url")) } });
+}
+
 const isTerminal = (aid) => (f) => (f.type === "done" || f.type === "error") && f.assistantMessageId === aid;
 
 const INIT = { type: "system", subtype: "init", session_id: "11111111-2222-3333-4444-555555555555" };
@@ -107,35 +121,64 @@ const delta = (t) => ({ type: "stream_event", event: { type: "content_block_delt
 const RESULT = { type: "result", subtype: "success", is_error: false, usage: { input_tokens: 1, output_tokens: 1 } };
 const QUEUED_RESULT = { ...RESULT, origin: { kind: "task-notification", producer: "session-task" } };
 const tasks = (...ids) => ({ type: "system", subtype: "background_tasks_changed", tasks: ids.map((id) => ({ task_id: id, run_id: `run-${id}`, task_type: "local_bash" })) });
+const toolUse = (id) => ({ type: "assistant", message: { content: [{ type: "tool_use", id, name: "Bash", input: { command: "true" } }] }, parent_tool_use_id: null });
+const toolResult = (id) => ({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: "X" }] }, parent_tool_use_id: null });
+const at = (name) => ({ waitFile: join(dir, name) });
 const go = (name) => writeFileSync(join(dir, name), "");
+
+const script = (sid, steps) => writeFileSync(join(dir, `${sid}.json`), JSON.stringify(steps));
+// A turn that leaves a background task behind.
+const STARTS_TASK = [INIT, "prompt", "replay", tasks("b1"), delta("started"), RESULT];
+const assistantRows = async (c, sid) => (await c.call("GET", `/api/sessions/${sid}/messages`)).body.messages
+  .filter((r) => r.role === "assistant").map((r) => [r.id, r.content, r.turnStatus]);
+/** Wait until the bridge logged `n` lines with event `msg` for the chat. */
+async function logged(sid, msg, n = 1, extra = "") {
+  const count = () => bridge.logs.text.split("\n").filter((l) => l.includes(`"${msg}"`) && l.includes(sid) && l.includes(extra)).length;
+  for (let i = 0; count() < n; i++) {
+    if (i > 400) throw new Error(`timed out waiting for ${n} x ${msg}\n${bridge.logs.text.slice(-3000)}`);
+    await sleep(25);
+  }
+}
+
+/** A local model service whose answer the test finishes by hand. */
+let ollama, ollamaUrl, ollamaAnswer = null;
+async function ollamaAsked() {
+  for (let i = 0; !ollamaAnswer; i++) { if (i > 400) throw new Error("the other engine was not asked"); await sleep(25); }
+  const res = ollamaAnswer; ollamaAnswer = null;
+  return () => res.end(JSON.stringify({ message: { content: "local answer" }, done: true }) + "\n");
+}
+const askOther = (c, n) => c.send({ type: "prompt", content: `prompt ${n}`, userMessageId: `u-${n}`, assistantMessageId: `a-${n}`, engine: "ollama", model: "fake" });
 
 before(async () => {
   if (!POSIX) return;
   dir = mkdtempSync(join(tmpdir(), "conduit-followup-"));
   mkdirSync(join(dir, "home"), { recursive: true });
-  const at = (name) => ({ waitFile: join(dir, name) });
-  writeFileSync(join(dir, "script.json"), JSON.stringify([
+  script(SID, [
     INIT, "prompt", "replay", tasks("b1"), delta("started"), RESULT,
     at("task1-ends"), tasks(), INIT, delta("task one "), at("turn1-ends"), delta("finished"), QUEUED_RESULT,
     "prompt", INIT, "replay", tasks("b2"), delta("answer two"), RESULT,
     at("task2-ends"), tasks(), INIT, delta("partial"), at("never"),
-  ]));
+  ]);
   port = await freePort(); pairPort = await freePort();
+  ollama = http.createServer((req, res) => {
+    if (req.url === "/api/chat") { req.resume(); res.writeHead(200); res.flushHeaders(); ollamaAnswer = res; } else { res.writeHead(200); res.end('{"models":[]}'); }
+  });
+  await new Promise((r) => ollama.listen(0, "127.0.0.1", r));
+  ollamaUrl = `http://127.0.0.1:${ollama.address().port}`;
+  bridge = await startBridge({ warm: true, env: { FAKE_CLAUDE_SCRIPT: dir, OLLAMA_HOST: ollamaUrl, CONDUIT_WARM_MAX: "16" } });
+  // Before the answer a process would start without the option (see warm.mjs).
+  await logged("", "warm_replay_support", 1, "true");
 });
 
 after(async () => {
   if (!dir) return;
   await stopBridge("SIGTERM");
+  ollama?.closeAllConnections(); ollama?.close();
   rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 test("a turn claude starts after background work is shown, stored, queued behind and stoppable", { skip: !POSIX, timeout: 120_000 }, async () => {
-  bridge = await startBridge({ warm: true, env: { FAKE_CLAUDE_SCRIPT: join(dir, "script.json") } });
-  const j = await (await fetch(`http://127.0.0.1:${pairPort}/api/pair/new`, { method: "POST" })).json();
-  const p = JSON.parse(Buffer.from(new URL(j.url).hash.slice(1), "base64url").toString());
-  bridgeKey = Uint8Array.from(Buffer.from(p.k, "base64url"));
-  device = await generateKeyPair();
-  const c = await client({ pair: { codeId: Uint8Array.from(Buffer.from(p.i, "base64url")), psk: Uint8Array.from(Buffer.from(p.p, "base64url")) } });
+  const c = await chatClient(SID);
 
   await c.prompt("P1");
   assert.equal((await c.waitFor(isTerminal("a-P1"), "P1 terminal")).type, "done");
@@ -171,6 +214,150 @@ test("a turn claude starts after background work is shown, stored, queued behind
   rows = (await c.call("GET", `/api/sessions/${SID}/messages`)).body.messages;
   assert.equal(rows.find((r) => r.id === second.assistantMessageId).content, "partial");
   assert.equal(rows.length, 6);
-  assert.equal((bridge.logs.text.match(/spawn_claude/g) || []).length, 2, "one start per prompt, none for claude's own turns");
+  assert.equal(bridge.logs.text.split("\n").filter((l) => l.includes("spawn_claude") && l.includes(SID)).length, 2, "one start per prompt, none for claude's own turns");
+  c.close();
+});
+
+const chat = (n) => `abcdabcd-1111-4222-8333-0000000000${n}`;
+
+test("a prompt sent before the first output of claude's own turn queues behind it", { skip: !POSIX, timeout: 60_000 }, async () => {
+  const sid = chat(10);
+  script(sid, [...STARTS_TASK, at("A1"), tasks(), INIT, tasks("x"), at("A2"), "noPrompt", delta("own report"), QUEUED_RESULT,
+    "prompt", INIT, "replay", delta("answer two"), RESULT]);
+  const c = await chatClient(sid);
+  await c.prompt("A1");
+  await c.waitFor(isTerminal("a-A1"), "A1 terminal");
+  go("A1");
+  await logged(sid, "warm_background", 3);
+  await c.prompt("A2");
+  await c.waitFor((f) => f.type === "queued" && f.assistantMessageId === "a-A2", "A2 queued");
+  go("A2");
+  await c.waitFor(isTerminal("a-A2"), "A2 terminal");
+  const rows = await assistantRows(c, sid);
+  assert.deepEqual(rows.map((r) => r[1]).sort(), ["answer two", "own report", "started"]);
+  assert.deepEqual(rows.find((r) => r[0] === "a-A2"), ["a-A2", "answer two", "ok"]);
+  const order = c.frames.filter((f) => f.type === "done").map((f) => f.assistantMessageId);
+  assert.equal(order.length, 3);
+  assert.equal(order.at(-1), "a-A2");
+  c.close();
+});
+
+test("a prompt queued behind an own turn that shows nothing starts at its end", { skip: !POSIX, timeout: 60_000 }, async () => {
+  const sid = chat(11);
+  script(sid, [...STARTS_TASK, at("B1"), tasks(), INIT, tasks("x"), at("B2"), QUEUED_RESULT, "prompt", INIT, "replay", delta("answer two"), RESULT]);
+  const c = await chatClient(sid);
+  await c.prompt("B1");
+  await c.waitFor(isTerminal("a-B1"), "B1 terminal");
+  go("B1");
+  await logged(sid, "warm_background", 3);
+  await c.prompt("B2");
+  await c.waitFor((f) => f.type === "queued", "B2 queued");
+  go("B2");
+  assert.equal((await c.waitFor(isTerminal("a-B2"), "B2 terminal")).type, "done");
+  assert.deepEqual(await assistantRows(c, sid), [["a-B1", "started", "ok"], ["a-B2", "answer two", "ok"]]);
+  c.close();
+});
+
+test("a prompt claude takes into its own turn keeps that turn's steps apart", { skip: !POSIX, timeout: 60_000 }, async () => {
+  const sid = chat(12);
+  script(sid, [...STARTS_TASK, "prompt", tasks(), INIT, { type: "stream_event", event: { type: "message_start" }, parent_tool_use_id: null }, toolUse("t-own"), toolResult("t-own"), "replay", delta("both answered"), QUEUED_RESULT]);
+  const c = await chatClient(sid);
+  await c.prompt("C1");
+  await c.waitFor(isTerminal("a-C1"), "C1 terminal");
+  await c.prompt("C2");
+  assert.equal((await c.waitFor(isTerminal("a-C2"), "C2 terminal")).type, "done");
+  const own = await c.waitFor((f) => f.type === "resumed", "claude's own turn");
+  assert.deepEqual([own.done, own.turnStatus, own.error], [true, "ok", null]);
+  assert.match(own.content, /^Claude took your next message into this run/);
+  const rows = await assistantRows(c, sid);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.find((r) => r[0] === "a-C2"), ["a-C2", "both answered", "ok"]);
+  assert.ok(!c.frames.some((f) => f.type === "activity" && f.assistantMessageId === "a-C2"), "no foreign step in the answer");
+  c.close();
+});
+
+test("claude's own turn during another engine's answer is shown once that answer is over", { skip: !POSIX, timeout: 60_000 }, async () => {
+  const sid = chat(13);
+  script(sid, [...STARTS_TASK, at("D1"), tasks(), INIT, delta("own "), toolUse("t-d"), toolResult("t-d"), delta("report"), QUEUED_RESULT, { wait: 50 },
+    tasks("x"), tasks(), INIT, delta("x".repeat(400_000)), delta("y".repeat(400_000)), delta("tail"), at("D2"), delta(" live"), QUEUED_RESULT]);
+  const c = await chatClient(sid);
+  await c.prompt("D1");
+  await c.waitFor(isTerminal("a-D1"), "D1 terminal");
+  await askOther(c, "D2");
+  const answer = await ollamaAsked();
+  go("D1");
+  await logged(sid, "warm_follow_up_held", 2);
+  await sleep(300);
+  assert.deepEqual(c.frames.filter((f) => f.assistantMessageId && !["a-D1", "a-D2"].includes(f.assistantMessageId)), [], "one live answer per chat");
+  answer();
+  await c.waitFor((f) => f.type === "resumed" && !f.done, "the second own turn, live");
+  const types = c.frames.filter((f) => ["resumed", "done", "error"].includes(f.type)).map((f) => [f.type, f.done ?? null, f.assistantMessageId]);
+  const [first, second] = c.frames.filter((f) => f.type === "resumed");
+  assert.deepEqual(types, [["done", null, "a-D1"], ["done", null, "a-D2"], ["resumed", true, first.assistantMessageId],
+    ["done", null, first.assistantMessageId], ["resumed", false, second.assistantMessageId]]);
+  assert.deepEqual([first.content, first.turnStatus], ["own report", "ok"]);
+  // Bounded while it is held, live from here on.
+  assert.ok(second.content.startsWith("x".repeat(400_000) + "y".repeat(100_000) + "\n\n[Cut here"), second.content.slice(-200));
+  assert.ok(second.content.length < 501_000);
+  go("D2");
+  await c.waitFor((f) => f.type === "chunk" && f.text === " live" && f.assistantMessageId === second.assistantMessageId, "its live text");
+  assert.equal((await c.waitFor(isTerminal(second.assistantMessageId), "its end")).type, "done");
+  assert.deepEqual((await assistantRows(c, sid)).map((r) => [r[1].slice(0, 12), r[2]]).sort(),
+    [["local answer", "ok"], ["own report", "ok"], ["started", "ok"], ["xxxxxxxxxxxx", "ok"]]);
+  c.close();
+});
+
+test("in the background phase a plain Stop changes nothing, one with scope background ends the work", { skip: !POSIX, timeout: 60_000 }, async () => {
+  const sid = chat(14);
+  script(sid, [...STARTS_TASK, at("E1"), tasks(), INIT, delta("report"), QUEUED_RESULT, tasks("b2"), at("never")]);
+  const c = await chatClient(sid);
+  await c.prompt("E1");
+  await c.waitFor(isTerminal("a-E1"), "E1 terminal");
+  await c.send({ type: "stop" }); // meant for the answer that has just ended
+  await c.send({ type: "ping" });
+  await c.waitFor((f) => f.type === "pong", "the stop to be handled");
+  go("E1");
+  const own = await c.waitFor((f) => f.type === "resumed", "claude's own turn");
+  assert.equal((await c.waitFor(isTerminal(own.assistantMessageId), "its end")).type, "done");
+  await logged(sid, "warm_background", 3);
+  assert.ok(!bridge.logs.text.split("\n").some((l) => l.includes("warm_kill") && l.includes(sid)));
+  await c.send({ type: "stop", scope: "background" });
+  await logged(sid, "warm_kill", 1, '"stop"');
+  await logged(sid, "warm_exit");
+  assert.equal((await assistantRows(c, sid)).length, 2);
+  c.close();
+});
+
+test("a held turn that is cut off by the end of the bridge is kept as interrupted", { skip: !POSIX, timeout: 60_000 }, async () => {
+  const sid = chat(15);
+  script(sid, [...STARTS_TASK, at("F1"), tasks(), INIT, delta("half a report"), at("never")]);
+  let c = await chatClient(sid);
+  await c.prompt("F1");
+  await c.waitFor(isTerminal("a-F1"), "F1 terminal");
+  await askOther(c, "F2");
+  await ollamaAsked();
+  go("F1");
+  await logged(sid, "warm_follow_up_held");
+  await stopBridge();
+  // Next: a claude that does not know --replay-user-messages.
+  bridge = await startBridge({ warm: true, env: { FAKE_CLAUDE_SCRIPT: dir, FAKE_CLAUDE_NO_REPLAY: "1" } });
+  await logged("", "warm_replay_support", 1, "false");
+  c = await chatClient(sid);
+  assert.deepEqual((await assistantRows(c, sid)).filter((r) => r[1] === "half a report").map((r) => r[2]), ["interrupted"]);
+  c.close();
+});
+
+test("a claude without --replay-user-messages stays on the warm path", { skip: !POSIX, timeout: 60_000 }, async () => {
+  const sid = chat(16);
+  script(sid, [INIT, "prompt", delta("one"), RESULT, "prompt", INIT, delta("two"), RESULT]);
+  const c = await chatClient(sid);
+  for (const n of ["G1", "G2"]) {
+    await c.prompt(n);
+    assert.equal((await c.waitFor(isTerminal(`a-${n}`), n)).type, "done");
+  }
+  assert.deepEqual(await assistantRows(c, sid), [["a-G1", "one", "ok"], ["a-G2", "two", "ok"]]);
+  await logged(sid, "warm_spawn");
+  assert.equal(bridge.logs.text.split("\n").filter((l) => l.includes("warm_spawn") && l.includes(sid)).length, 1);
+  assert.ok(!bridge.logs.text.includes("warm_fallback_oneshot"));
   c.close();
 });

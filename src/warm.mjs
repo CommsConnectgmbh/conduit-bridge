@@ -16,13 +16,18 @@
 import { getEngine, isQueuedTurnResult } from "./engines.mjs";
 import { noteClaudeModel } from "./models.mjs";
 const resolveClaudeModel = (m) => getEngine("claude").resolveModel(m);
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 
 // From the end of a background task to the turn the CLI starts for it: 0.05 to
 // 0.14 s measured (claude 2.1.354). Generous, since it only delays a kill.
 const FOLLOW_UP_GRACE_MS = 10_000;
+
+// Without --replay-user-messages only: from the result of the CLI's own turn to
+// the init of the turn for a waiting prompt (0.05 to 0.08 s measured). If none
+// comes, the CLI had answered the prompt inside its own turn.
+const NEXT_TURN_MS = 3_000;
 
 // One NDJSON event may not exceed this; see onStdout.
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
@@ -86,12 +91,39 @@ export function createWarmPool({
   bgMaxMs = 4 * 3600_000,
   // Called with { sid, model, readOnly } at the first output of a turn the CLI
   // started by itself. Returns handlers as for runTurn, or null to drop it.
+  // onDone gets { absorbed: true } when the CLI went on with a prompt inside
+  // that turn: the rest of the output belongs to the prompt.
   onFollowUp = null,
+  // Called with { sid } when such a turn is over without onFollowUp handlers.
+  onOwnTurnEnd = null,
 }) {
   /** sid -> proc */
   const procs = new Map();
   /** Killed procs whose process has not exited yet (SIGKILL follows after 2s). */
   const dying = new Set();
+
+  // Whether the CLI knows --replay-user-messages: asked once, from --help. An
+  // older CLI refuses to start with it. Until the answer is there, and if there
+  // is none, processes start without it (see `replay` in routeEvent).
+  let replaySupport = null;
+  let probing = null;
+  let probe = null;
+  function probeReplay() {
+    if (replaySupport !== null || probing) return probing;
+    probing = new Promise((resolve) => {
+      try {
+        probe = execFile(claudeBin, ["--help"], { cwd: defaultCwd, env, timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024 },
+          (err, out) => resolve(err ? null : /--replay-user-messages\b/.test(out)));
+        probe.stdin?.end();
+      } catch { resolve(null); }
+    }).then((known) => {
+      replaySupport = known;
+      probing = probe = null;
+      log(known === null ? "warn" : "info", "warm_replay_support", { supported: known });
+    });
+    return probing;
+  }
+  const ready = probeReplay();
 
   function killProc(p, reason) {
     if (!p) return;
@@ -115,7 +147,7 @@ export function createWarmPool({
   function hasBackground(p) {
     if (!p.alive || p.busy) return false;
     const now = Date.now();
-    if (p.selfTurn && now - p.lastOutAt <= stallMs) return true;
+    if (p.selfTurn) return true; // the stall watchdog bounds it
     if (now < p.followUpUntil) return true;
     for (const since of p.bgTasks.values()) if (now - since < bgMaxMs) return true;
     return false;
@@ -133,7 +165,7 @@ export function createWarmPool({
     p.bgTasks = next;
     if (ended) {
       p.lastUsed = now;
-      p.followUpUntil = now + FOLLOW_UP_GRACE_MS;
+      if (bgMaxMs > 0) p.followUpUntil = now + FOLLOW_UP_GRACE_MS;
     }
     log("info", "warm_background", { sid: p.sid, tasks: next.size });
   }
@@ -162,20 +194,18 @@ export function createWarmPool({
         killProc(p, "idle");
         continue;
       }
-      // Busy but silent past the stall window → the turn is wedged and will
+      // At work but silent past the stall window → the turn is wedged and will
       // never resolve on its own. Surface a clear error (so the UI stops showing
       // "Stockt seit Xs" forever and the user can retry) and kill the proc; the
       // next turn respawns with --resume, so conversation context survives.
-      if (p.busy && p.turn && !p.turn.finished && now - (p.lastOutAt || p.lastUsed) > stallMs) {
-        const t = p.turn;
-        t.finished = true;
-        const secs = Math.round((now - (p.lastOutAt || p.lastUsed)) / 1000);
+      const silentMs = now - (p.lastOutAt || p.lastUsed);
+      if ((p.busy || p.selfTurn) && silentMs > stallMs) {
         // Second argument marks this as a terminal stall verdict. The caller
         // otherwise treats an early onError as "warm path misbehaved" and
         // retries the same prompt through the one-shot spawn — re-running a
         // turn that had already been executing for the whole stall window.
-        t.handlers.onError?.(
-          `The answer stalled for ${secs}s without new output and was stopped. Check the current result and saved work log before continuing.`,
+        failTurns(p,
+          `The answer stalled for ${Math.round(silentMs / 1000)}s without new output and was stopped. Check the current result and saved work log before continuing.`,
           { stall: true },
         );
         killProc(p, "stall");
@@ -183,6 +213,25 @@ export function createWarmPool({
     }
   }, 30_000);
   idleTimer.unref?.();
+
+  /** End what runs in `p` with an error: the CLI's own turn, then the prompt. */
+  function failTurns(p, msg, info) {
+    const { followUp, turn } = p;
+    p.followUp = null;
+    p.selfTurn = false;
+    for (const t of [followUp, turn]) {
+      if (!t || t.finished) continue;
+      t.finished = true;
+      clearTimers(t);
+      t.handlers.onError?.(msg, info);
+    }
+  }
+
+  function clearTimers(t) {
+    if (t.replyTimer) clearTimeout(t.replyTimer);
+    if (t.endTimer) clearTimeout(t.endTimer);
+    t.replyTimer = t.endTimer = null;
+  }
 
   function onStartupTimeout(p) {
     p.startupTimer = null;
@@ -223,7 +272,6 @@ export function createWarmPool({
 
   function onExit(p, code, signal) {
     if (p.startupTimer) { clearTimeout(p.startupTimer); p.startupTimer = null; }
-    if (p.turn?.replyTimer) { clearTimeout(p.turn.replyTimer); p.turn.replyTimer = null; }
     // Drain the decoder and any final line the process did not newline-terminate,
     // so a last complete record is not lost on exit.
     try {
@@ -236,22 +284,23 @@ export function createWarmPool({
     if (procs.get(p.sid) === p) procs.delete(p.sid);
     dying.delete(p);
     if (!p.exitedAt) { p.exitedAt = Date.now(); p.markExited(); }
-    const t = p.turn;
-    p.turn = null;
+    // Pass the reason through: a deliberate stop/shutdown/eviction is
+    // terminal, not "the warm path failed early". Without this the caller
+    // retries the prompt through a one-shot spawn and the stop button
+    // re-runs the very thing it was pressed to cancel.
+    const deliberate = p.killReason === "stop" || p.killReason === "shutdown" || p.killReason === "evict"
+      || p.killReason === "retire";
+    const msg = `warm claude exited (code ${code}${signal ? ", " + signal : ""}): ${p.stderrBuf.trim().slice(0, 300) || "unbekannt"}`;
+    const info = deliberate ? { terminal: true, reason: p.killReason } : undefined;
+    const { waiting } = p;
+    const unseen = p.selfTurn && !p.followUp;
+    p.waiting = null;
     p.busy = false;
-    if (t && !t.finished) {
-      t.finished = true;
-      // Pass the reason through: a deliberate stop/shutdown/eviction is
-      // terminal, not "the warm path failed early". Without this the caller
-      // retries the prompt through a one-shot spawn and the stop button
-      // re-runs the very thing it was pressed to cancel.
-      const deliberate = p.killReason === "stop" || p.killReason === "shutdown" || p.killReason === "evict"
-        || p.killReason === "retire";
-      t.handlers.onError?.(
-        `warm claude exited (code ${code}${signal ? ", " + signal : ""}): ${p.stderrBuf.trim().slice(0, 300) || "unbekannt"}`,
-        deliberate ? { terminal: true, reason: p.killReason } : undefined,
-      );
-    }
+    failTurns(p, msg, info);
+    if (p.turn) clearTimers(p.turn);
+    p.turn = null;
+    waiting?.handlers.onError?.(msg, info);
+    if (unseen) onOwnTurnEnd?.({ sid: p.sid });
     log("info", "warm_exit", { sid: p.sid, code, signal });
   }
 
@@ -274,9 +323,55 @@ export function createWarmPool({
     if (!handlers) { p.selfTurn = "dropped"; return null; }
     p.busy = true;
     p.lastUsed = Date.now();
-    p.turn = { handlers, followUp: true, sawDelta: false, finished: false, replyTimer: null, replyArmed: false, hooksRunning: 0 };
+    p.followUp = { handlers, sawDelta: false, finished: false };
     log("info", "warm_follow_up", { sid: p.sid });
-    return p.turn;
+    return p.followUp;
+  }
+
+  /** The CLI's own turn is over; what waited for it goes on. */
+  function endOwnTurn(p, ev, info) {
+    const f = p.followUp;
+    p.selfTurn = false;
+    p.followUp = null;
+    p.lastUsed = Date.now();
+    p.busy = !!p.turn;
+    if (f) endTurn(f, ev, info);
+    // A process being ended starts nothing; its exit reports what waited.
+    const waiting = p.alive ? p.waiting : null;
+    if (waiting) { p.waiting = null; runTurn(waiting); }
+    if (!f) onOwnTurnEnd?.({ sid: p.sid });
+  }
+
+  /** Tell the caller how a turn ended. `ev` is its result, if it has its own. */
+  function endTurn(t, ev, info) {
+    if (t.finished) return;
+    t.finished = true;
+    clearTimers(t);
+    // Tool calls the permission policy refused, collected by the CLI. Told
+    // to the caller before the turn ends so the notice lands in the answer.
+    if (Array.isArray(ev?.permission_denials) && ev.permission_denials.length) {
+      t.handlers.onPermissionDenied?.(ev.permission_denials.map((d) => d?.tool_name));
+    }
+    if (ev?.is_error) {
+      // Terminal: the CLI ran the turn and reported a failure. Without the
+      // flag the caller reads this as "warm misbehaved before producing
+      // output" and re-runs the prompt through the one-shot path — so a turn
+      // that had already executed its tools executes them a second time.
+      t.handlers.onError?.(
+        ev.result ? String(ev.result).slice(0, 600) : "Claude reported an error",
+        { terminal: true, reason: "cli_error" },
+      );
+      return;
+    }
+    if (ev) t.handlers.onUsageEvent?.(ev);
+    t.handlers.onDone?.(info);
+  }
+
+  function endPrompt(p, t, ev) {
+    p.busy = false;
+    p.lastUsed = Date.now();
+    p.turn = null;
+    endTurn(t, ev);
   }
 
   function routeEvent(p, line) {
@@ -289,6 +384,7 @@ export function createWarmPool({
       p.claudeSessionId = ev.session_id;
       // Every turn opens with an init; without a prompt of ours it is the CLI's.
       if (!t) p.selfTurn = true;
+      if (t?.endTimer) { clearTimeout(t.endTimer); t.endTimer = null; }
       t?.handlers.onSessionId?.(ev.session_id);
       return;
     }
@@ -296,13 +392,35 @@ export function createWarmPool({
       onBackgroundTasks(p, ev.tasks);
       return;
     }
-    if (!t && p.selfTurn) t = openFollowUp(p, ev);
-    if (!t && ev.type === "result") { p.selfTurn = false; p.lastUsed = Date.now(); }
-    if (!t || t.finished) return;
+    // A prompt written just before the CLI began a turn of its own: the CLI
+    // confirms a prompt before it asks the model about it, so model output
+    // ahead of the confirmation is the CLI's own turn. (Local commands such as
+    // /cost print their text first, but without stream events.)
+    if (t && p.replay && !t.taken && !p.selfTurn && ev.type === "stream_event" && !ev.parent_tool_use_id) p.selfTurn = true;
     if (ev.type === "user" && ev.isReplay) {
-      if (t.uuid && ev.uuid === t.uuid) t.taken = true;
+      if (t && ev.uuid === t.uuid) {
+        t.taken = true;
+        // Taken into the CLI's own turn: from here on it answers the prompt,
+        // and that turn's result is the only one that follows.
+        if (p.selfTurn) endOwnTurn(p, null, { absorbed: true });
+      }
       return;
     }
+    if (p.selfTurn) {
+      const prompt = t;
+      // The CLI is at work, so the prompt behind it is not stuck.
+      if (prompt) { clearTimers(prompt); prompt.handlers.onWaiting?.(); }
+      if (ev.type === "result") {
+        endOwnTurn(p, ev);
+        // Only the CLI's own turns carry an origin: anything else is the
+        // prompt's result, and no other will follow.
+        if (prompt && !isQueuedTurnResult(ev)) endPrompt(p, prompt, ev);
+        else if (prompt) armReply(p, prompt);
+        return;
+      }
+      t = p.followUp || openFollowUp(p, ev);
+    }
+    if (!t || t.finished) return;
     // Only the model side counts: a stream event, a message, a result, or the
     // CLI's notice that it is retrying the API. Hook and status events come
     // before any request and say nothing about whether one will ever be sent.
@@ -342,6 +460,7 @@ export function createWarmPool({
     if (ev.type === "assistant" && ev.message?.content) {
       for (const block of ev.message.content) {
         if (block.type === "tool_use") {
+          t.sawTool = true;
           t.handlers.onToolUse?.(block);
         } else if (block.type === "text" && !t.sawDelta && !ev.parent_tool_use_id && typeof block.text === "string" && block.text) {
           t.newBlock = true;
@@ -359,44 +478,22 @@ export function createWarmPool({
       }
       return;
     }
-    if (ev.type === "result") p.selfTurn = false;
-    // Unless the CLI had taken the prompt into that turn (it does so when a
-    // prompt arrives while its own turn runs): then no other result follows.
-    if (ev.type === "result" && isQueuedTurnResult(ev) && !t.followUp && !t.taken) {
+    if (ev.type !== "result") return;
+    if (isQueuedTurnResult(ev) && !t.taken) {
       // A turn the CLI queued by itself ended (on --resume: the notifications
       // of background tasks the previous process left behind), not the prompt.
       // Taken as the prompt's end, the turn read as empty, the caller re-ran
       // the prompt through a one-shot spawn with the same --resume id, and two
       // agents worked the same chat while this process went on answering.
       log("info", "warm_queued_result_ignored", { sid: p.sid, origin: String(ev.origin.kind).slice(0, 40) });
-      return;
-    }
-    if (ev.type === "result") {
-      // Tool calls the permission policy refused, collected by the CLI. Told
-      // to the caller before the turn ends so the notice lands in the answer.
-      if (Array.isArray(ev.permission_denials) && ev.permission_denials.length) {
-        t.handlers.onPermissionDenied?.(ev.permission_denials.map((d) => d?.tool_name));
-      }
-      t.finished = true;
-      p.busy = false;
-      p.lastUsed = Date.now();
-      p.turn = null;
-      if (ev.is_error) {
-        // Terminal: the CLI ran the turn and reported a failure. Without the
-        // flag the caller reads this as "warm misbehaved before producing
-        // output" and re-runs the prompt through the one-shot path — so a turn
-        // that had already executed its tools executes them a second time.
-        t.handlers.onError?.(
-          ev.result ? String(ev.result).slice(0, 600) : "Claude reported an error",
-          { terminal: true, reason: "cli_error" },
-        );
-      }
-      else {
-        t.handlers.onUsageEvent?.(ev);
-        t.handlers.onDone?.();
+      // Without confirmations the output so far may have been the answer.
+      if (!p.replay && (t.sawText || t.sawTool)) {
+        t.endTimer = setTimeout(() => { if (p.turn === t && !t.finished) endPrompt(p, t, ev); }, NEXT_TURN_MS);
+        t.endTimer.unref?.();
       }
       return;
     }
+    endPrompt(p, t, ev);
   }
 
   function onStdout(p, d) {
@@ -440,6 +537,7 @@ export function createWarmPool({
     // warm unveraendert an --model und wurde nur im One-Shot zu "sonnet".
     targetModel = resolveClaudeModel(targetModel);
 
+    probeReplay(); // asks again only if there was no answer so far
     const args = [
       "--print",
       "--input-format", "stream-json",
@@ -447,7 +545,7 @@ export function createWarmPool({
       "--include-partial-messages",
       "--verbose",
       // Says when the CLI takes a prompt, see `taken` in routeEvent.
-      "--replay-user-messages",
+      ...(replaySupport ? ["--replay-user-messages"] : []),
       // Same policy as the one-shot path (agent-policy.mjs); default
       // bypassPermissions.
       ...getEngine("claude").permissionArgs({ readOnly }),
@@ -478,9 +576,14 @@ export function createWarmPool({
       outDecoder: new StringDecoder("utf8"),
       exitedAt: 0, markExited: null, exited: null,
       firstOutAt: 0, startupTimer: null,
-      // Background tasks (key -> first seen), the CLI's own turn, and until
-      // when one is expected to start; see hasBackground.
-      bgTasks: new Map(), selfTurn: false, followUpUntil: 0,
+      // Started with --replay-user-messages.
+      replay: replaySupport === true,
+      // Background tasks (key -> first seen) and until when the CLI is expected
+      // to start a turn of its own; see hasBackground.
+      bgTasks: new Map(), followUpUntil: 0,
+      // The CLI's own turn, from its init to its result; its handlers once it
+      // showed output; and the runTurn call that waits for its end.
+      selfTurn: false, followUp: null, waiting: null,
     };
     if (startupMs > 0) {
       p.startupTimer = setTimeout(() => onStartupTimeout(p), startupMs);
@@ -502,10 +605,14 @@ export function createWarmPool({
   /**
    * Run one turn for `sid`. Reuses the warm proc if present, else spawns one.
    * handlers: { onSessionId, onChunk, onToolUse, onToolResult, onPermissionDenied, onUsageEvent, onDone, onError }
-   * Returns true if the turn was started, false if the proc was busy.
+   * While the CLI runs a turn of its own the prompt waits here for its end;
+   * handlers.onWaiting says that this turn is still at work.
+   * Returns true if the turn was started (or waits), false if the proc was busy.
    */
-  function runTurn({ sid, sess, cwd, prompt, model: modelIn, readOnly = false, handlers }) {
+  function runTurn(call) {
+    const { sid, sess, cwd, prompt, model: modelIn, readOnly = false, handlers } = call;
     let p = procs.get(sid);
+    if (p?.alive && p.selfTurn && !p.turn && !p.waiting) { p.waiting = call; return true; }
     let targetModel = modelIn || sess?.model || model;
     // Dieselbe Abbildung wie im Prozess-Pfad. Vorher standen hier exakte
     // Vergleiche und dort ein includes(): ein Modell wie "claude-sonnet-4" ging
@@ -583,6 +690,9 @@ export function createWarmPool({
     return !!(p && p.alive);
   }
 
+  /** The CLI is in a turn it started by itself, shown to the caller or not. */
+  function ownTurn(sid) { return !!procs.get(sid)?.selfTurn; }
+
   /** Processes at work without a turn of ours (see hasBackground). */
   function backgroundCount() { return [...procs.values()].filter(hasBackground).length; }
   function hasBackgroundWork(sid) {
@@ -590,10 +700,16 @@ export function createWarmPool({
     return !!p && hasBackground(p);
   }
 
-  function killAll() { for (const p of [...procs.values()]) killProc(p, "shutdown"); }
+  /** Anything goes on in the process of `sid`: a turn, or work beyond one. */
+  function isWorking(sid) {
+    const p = procs.get(sid);
+    return !!p && (p.busy || p.bgTasks.size > 0 || hasBackground(p));
+  }
+
+  function killAll() { probe?.kill("SIGKILL"); for (const p of [...procs.values()]) killProc(p, "shutdown"); }
   function stats() {
     return { warm: procs.size, busy: [...procs.values()].filter((p) => p.busy).length };
   }
 
-  return { runTurn, stop, retire, has, backgroundCount, hasBackgroundWork, killAll, stats };
+  return { ready, runTurn, stop, retire, has, ownTurn, backgroundCount, hasBackgroundWork, isWorking, killAll, stats };
 }

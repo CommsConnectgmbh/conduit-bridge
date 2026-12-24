@@ -127,6 +127,7 @@ before(async () => {
   writeFileSync(fake, `#!${process.execPath}
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+if (process.argv.includes("--help")) process.exit(0);
 if (process.argv[2] === "auth") { process.stdout.write(JSON.stringify({ loggedIn: true }) + "\\n"); process.exit(0); }
 const LOG = ${JSON.stringify(fakeLog)};
 const warm = process.argv.includes("--input-format");

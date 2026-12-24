@@ -8,6 +8,7 @@
 // api_retry notice instead.
 import { createInterface } from "node:readline";
 
+if (process.argv.includes("--help")) { process.stdout.write("Usage: claude [options]\n  --replay-user-messages  Re-emit user messages\n"); process.exit(0); }
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const delay = Number(process.env.FAKE_CLAUDE_INIT_THEN_DELAY_MS || 0);
 const sid = "11111111-2222-3333-4444-555555555555";
