@@ -127,3 +127,24 @@ test("one-shot CLAUDE.readEvent: a result of a CLI-queued turn says nothing abou
   claude.readEvent({ type: "result", is_error: true, result: "boom", origin: { kind: "human" } }, sink);
   assert.deepEqual(seen, { errors: ["boom"], usage: 2, denied: 0 });
 });
+
+const hookAnswer = { type: "result", subtype: "success", is_error: false, num_turns: 0, result: "Hook answer." };
+
+test("warm: text that comes only in the result is the answer, otherwise it is not repeated", skipWin, async () => {
+  const [a, b, c] = await warmTurns([[hookAnswer], [start(0), delta(0, "Hi."), { ...hookAnswer, result: "Hi." }], [assistant(text("Full.")), { ...hookAnswer, result: "Full." }]]);
+  assert.deepEqual([a, b, c], [["Hook answer."], ["Hi."], ["Full."]]);
+});
+
+test("one-shot CLAUDE.readEvent: text that comes only in the result is the answer, never an error or a repeat", () => {
+  const read = (...events) => {
+    let content = "";
+    const errors = [];
+    const sink = { hasContent: () => !!content, onChunk: (t) => { content += t; }, onError: (m) => errors.push(m), onUsage() {}, onPermissionDenied() {} };
+    for (const ev of events) getEngine("claude").readEvent(ev, sink);
+    return { content, errors };
+  };
+  assert.deepEqual(read(hookAnswer), { content: "Hook answer.", errors: [] });
+  assert.deepEqual(read(assistant(text("Hi.")), { ...hookAnswer, result: "Hi." }), { content: "Hi.", errors: [] });
+  assert.deepEqual(read({ ...hookAnswer, is_error: true, result: "boom" }), { content: "", errors: ["boom"] });
+  assert.deepEqual(read({ ...hookAnswer, origin: { kind: "task-notification" } }), { content: "", errors: [] });
+});

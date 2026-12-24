@@ -168,6 +168,9 @@ const CLAUDE = {
       }
       if (ev.is_error) {
         sink.onError(ev.result ? String(ev.result).slice(0, 600) : "Claude reported an error");
+      } else if (!sink.hasContent() && typeof ev.result === "string" && ev.result.trim()) {
+        // Beantwortet ein Hook einen Slash-Befehl selbst, steht der Text nur hier.
+        sink.onChunk(ev.result);
       }
       sink.onUsage(ev);
     }
