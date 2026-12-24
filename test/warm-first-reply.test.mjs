@@ -13,7 +13,7 @@ const { createWarmPool, isModelActivity } = await import("../src/warm.mjs");
 const skipWin = { skip: process.platform === "win32" };
 const FAKE = fileURLToPath(new URL("./fixtures/fake-claude-silent.mjs", import.meta.url));
 
-function runOne({ env = {}, firstReplyMs, startupMs = 5000, hookMaxMs }) {
+async function runOne({ env = {}, firstReplyMs, startupMs = 5000, hookMaxMs }) {
   const dir = mkdtempSync(join(tmpdir(), "warm-first-reply-"));
   const logs = [];
   const noReply = [];
@@ -22,6 +22,7 @@ function runOne({ env = {}, firstReplyMs, startupMs = 5000, hookMaxMs }) {
     log: (lvl, msg, meta) => logs.push({ lvl, msg, meta }), isUuid: () => false,
     startupMs, stallMs: 60_000, firstReplyMs, onNoReply: (x) => noReply.push(x), ...(hookMaxMs ? { hookMaxMs } : {}),
   });
+  await pool.ready; // its --help run would compete with the start timed here
   const started = Date.now();
   return new Promise((resolve) => {
     const chunks = [];
@@ -49,12 +50,13 @@ test("isModelActivity: model events count, hook and status events do not", () =>
 });
 
 test("warm: init and hook events but no model activity end the turn after firstReplyMs", skipWin, async () => {
-  const r = await runOne({ firstReplyMs: 600, env: { FAKE_CLAUDE_INIT_THEN_DELAY_MS: "8000", FAKE_CLAUDE_PRE_EVENTS: "hooks" } });
-  assert.match(r.error, /did not start to answer within 1s/);
+  // Long enough for the stand-in to print its init on a loaded machine.
+  const r = await runOne({ firstReplyMs: 3000, env: { FAKE_CLAUDE_INIT_THEN_DELAY_MS: "20000", FAKE_CLAUDE_PRE_EVENTS: "hooks" } });
+  assert.match(r.error, /did not start to answer within 3s/);
   assert.equal(r.info?.startup, true);
   assert.equal(r.info?.stall, true, "terminal, so the caller does not retry one-shot");
   assert.equal(r.info?.noReply, true);
-  assert.ok(r.ms >= 550 && r.ms < 5000, `ended after ${r.ms} ms`);
+  assert.ok(r.ms >= 2950 && r.ms < 15_000, `ended after ${r.ms} ms`);
   assert.ok(r.logs.some((l) => l.msg === "warm_no_reply" && l.meta?.sawInit === true));
   assert.ok(r.logs.some((l) => l.msg === "warm_kill" && l.meta?.reason === "no_reply"));
   assert.equal(r.noReply.length, 1);

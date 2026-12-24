@@ -151,6 +151,7 @@ before(async () => {
   const fake = join(dir, "fake-claude.mjs");
   writeFileSync(fake, `#!${process.execPath}
 import { appendFileSync, existsSync } from "node:fs";
+if (process.argv.includes("--help")) process.exit(0);
 if (process.argv[2] === "auth") { process.stdout.write(JSON.stringify({ loggedIn: true }) + "\\n"); process.exit(0); }
 const LOG = ${JSON.stringify(fakeLog)};
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
