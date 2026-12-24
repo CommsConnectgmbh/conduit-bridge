@@ -123,6 +123,8 @@ async function world() {
     };
     const frames = [];
     const chat = sid ? await session.open(KIND.CHAT, { sid }) : null;
+    let closed = false;
+    chat?.on("close", () => { closed = true; });
     const reader = new MessageReader({ maxBytes: 1e6, onMessage: (m) => frames.push(JSON.parse(Buffer.from(m))) });
     chat?.on("data", (x) => reader.push(x));
     /** Send a prompt and wait for its first text, or with "ok" for its end. */
@@ -134,7 +136,7 @@ async function world() {
       await until(() => frames.some((f) => f.type === type && f.assistantMessageId === `a-${tag}`), `${tag} ${type}`);
       return w.run(tag);
     };
-    return { call, prompt, frames, close: () => session.goaway() };
+    return { call, prompt, chatClosed: () => closed, close: () => session.goaway() };
   };
   w.run = (tag) => readFileSync(join(dir, "runs.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.tag === tag);
   w.sql = (fn) => {
@@ -211,7 +213,7 @@ test("retention removes the files of expired chats only, with the journal on or 
     assert.deepEqual(w.files(OLD), {});
   }
   assert.deepEqual([on.chats(), off.chats()], [[CURRENT, BUSY], [CURRENT]]);
-  assert.ok(viewer.frames.some((f) => f.message === "This chat was deleted."), "an app that has the expired chat open was not told");
+  assert.ok(viewer.chatClosed(), "the expired chat stayed open in an app");
   for (const [w, sid, files] of kept) assert.deepEqual(w.files(sid), files, `files of ${sid} changed`);
   assert.ok(!on.overview().includes(OLD) && on.overview().includes(CURRENT) && on.overview().includes(BUSY));
   // Off: only the entry of the deleted chat goes, nothing is written.
