@@ -134,7 +134,7 @@ async function world() {
       await until(() => frames.some((f) => f.type === type && f.assistantMessageId === `a-${tag}`), `${tag} ${type}`);
       return w.run(tag);
     };
-    return { call, prompt, close: () => session.goaway() };
+    return { call, prompt, frames, close: () => session.goaway() };
   };
   w.run = (tag) => readFileSync(join(dir, "runs.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.tag === tag);
   w.sql = (fn) => {
@@ -201,6 +201,7 @@ test("retention removes the files of expired chats only, with the journal on or 
   const kept = [[on, CURRENT], [on, BUSY], [on, ORPHAN], [off, CURRENT], [off, ORPHAN]].map(([w, sid]) => [w, sid, w.files(sid)]);
   for (const [, sid, files] of kept) assert.equal(Object.keys(files).length, 4, sid);
   const offOverview = off.overview();
+  const viewer = await on.client(OLD);
 
   // Housekeeping runs one minute after the start.
   for (const w of [on, off]) assert.ok(w.chats().includes(OLD), "expired chat gone before the first housekeeping");
@@ -210,6 +211,7 @@ test("retention removes the files of expired chats only, with the journal on or 
     assert.deepEqual(w.files(OLD), {});
   }
   assert.deepEqual([on.chats(), off.chats()], [[CURRENT, BUSY], [CURRENT]]);
+  assert.ok(viewer.frames.some((f) => f.message === "This chat was deleted."), "an app that has the expired chat open was not told");
   for (const [w, sid, files] of kept) assert.deepEqual(w.files(sid), files, `files of ${sid} changed`);
   assert.ok(!on.overview().includes(OLD) && on.overview().includes(CURRENT) && on.overview().includes(BUSY));
   // Off: only the entry of the deleted chat goes, nothing is written.
@@ -254,7 +256,7 @@ test("files that cannot be removed: kept as a job over a crash, never seen by a 
   for (const d of [w.journalDir, w.cpDir]) chmodSync(d, 0o500);
   assert.equal((await c.call("DELETE", `/api/sessions/${OLD}`)).status, 200);
   const status = async () => (await c.call("GET", "/api/status")).body.journal;
-  assert.equal((await status()).ok, false);
+  assert.equal((await status()).ok, false, "files that could not be removed are not reported");
   assert.ok((await status()).errors.some((e) => e.what === "journal_delete"));
   await w.stop("SIGKILL");
   assert.deepEqual([w.chats(), w.jobs(), w.files(OLD)], [[], [OLD], files]);
@@ -296,7 +298,7 @@ test("an agent that outlives the bridge keeps the job open; what it saves late g
   await w.start();
   c = await w.client(OLD);
   const run = await c.prompt("N1", "ok");
-  assert.equal(run.checkpoint, null);
+  assert.equal(run.checkpoint, null, "the new chat shares a file with the old agent, which is still writing");
   // Longer than a job without a running agent takes.
   await sleep(15_000);
   assert.deepEqual(w.jobs(), [OLD], "job closed although the old agent is running");
