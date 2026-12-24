@@ -2472,6 +2472,9 @@ function releaseHeldFollowUps(rt) {
     if (!inf.done) {
       if (rt.inflightClearTimer) { clearTimeout(rt.inflightClearTimer); rt.inflightClearTimer = null; }
       rt.inflight = inf;
+      // The optional limit counts from when the owner was last connected; the
+      // timer may have ended the answer before this one, so look again now.
+      if (ORPHAN_CHILD_GRACE_MS > 0 && rt.subscribers.size === 0 && !rt.orphanKillTimer) armOrphanTimer(rt, sessionOwner(rt.sid), 0);
     }
     announceTurn(rt, inf);
     if (!inf.done) return true;
