@@ -182,6 +182,16 @@ db.exec(`
   );
 `);
 
+// A null list is reserved for internal callers. HTTP reads always supply a
+// list, even when none of the protected chats is authorized.
+function visibleHistorySql(param) {
+  return `(${param} IS NULL OR NOT EXISTS (
+    SELECT 1 FROM bridge_kv marker
+    WHERE marker.key = 'scout.v1:' || s.id
+      AND (marker.value <> '1' OR s.id NOT IN (SELECT value FROM json_each(${param})))
+  ))`;
+}
+
 const Q = {
   upsertSessionGuarded: db.prepare(`
     INSERT INTO sessions (id, user_email, title, created_at, updated_at)
@@ -259,7 +269,7 @@ const Q = {
       AND (?1 <> 'ok' OR turn_status IS NULL OR turn_status IN ('queued', 'running'))
   `),
   assistantFor: db.prepare(`SELECT id, content, turn_status, turn_error, model FROM messages WHERE session_id = ? AND reply_to = ? ORDER BY ts ASC LIMIT 1`),
-  getAssistantTurn: db.prepare(`SELECT id, session_id, reply_to, ts, model, turn_status, turn_error, length(content) AS chars FROM messages WHERE id = ? AND session_id = ? AND role = 'assistant'`),
+  getAssistantTurn: db.prepare(`SELECT id, session_id, reply_to, ts, model, turn_status, turn_error, end_kind, length(content) AS chars FROM messages WHERE id = ? AND session_id = ? AND role = 'assistant'`),
   listMessages: db.prepare(`SELECT id, role, content, ts, reply_to, model, turn_status, turn_error FROM messages WHERE session_id = ? ORDER BY ts ASC`),
   // Turns a previous process left open. Read first (for the journal), then
   // closed in one statement each.
@@ -276,7 +286,7 @@ const Q = {
   insertAudit: db.prepare(`INSERT INTO audit_log (id, session_id, assistant_id, tool_use_id, ts, tool, summary, status, input_full) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)`),
   finishAudit: db.prepare(`UPDATE audit_log SET status = ?, output = ?, output_bytes = ?, duration_ms = ? WHERE session_id = ? AND tool_use_id IS ? AND status = 'running'`),
   getAuditStep: db.prepare(`
-    SELECT a.id, a.assistant_id, a.tool, a.summary, a.status, a.ts,
+    SELECT a.id, a.session_id, a.assistant_id, a.tool, a.summary, a.status, a.ts,
            a.input_full, a.output, a.output_bytes, a.duration_ms
     FROM audit_log a JOIN sessions s ON s.id = a.session_id
     WHERE a.id = ? AND s.user_email = ?
@@ -298,8 +308,8 @@ const Q = {
   listAudit: db.prepare(`
     SELECT a.id, a.session_id, s.title AS session_title, a.tool, a.summary, a.status, a.ts
     FROM audit_log a JOIN sessions s ON s.id = a.session_id
-    WHERE s.user_email = ? AND a.ts >= ?
-    ORDER BY a.ts DESC LIMIT ?
+    WHERE s.user_email = ?1 AND a.ts >= ?2 AND ${visibleHistorySql("?4")}
+    ORDER BY a.ts DESC LIMIT ?3
   `),
   // Task overview across all chats of one account: every answer (a task) with
   // its chat, the start of the request it answers and how it ended.
@@ -311,7 +321,7 @@ const Q = {
     FROM messages m
     JOIN sessions s ON s.id = m.session_id
     LEFT JOIN messages u ON u.id = m.reply_to AND u.session_id = m.session_id
-    WHERE s.user_email = ?1 AND m.role = 'assistant' AND m.ts >= ?2
+    WHERE s.user_email = ?1 AND m.role = 'assistant' AND m.ts >= ?2 AND ${visibleHistorySql("?4")}
     ORDER BY m.ts DESC LIMIT ?3
   `),
   // Tasks that are still open, however old: running or queued, or the newest
@@ -326,7 +336,7 @@ const Q = {
     FROM messages m
     JOIN sessions s ON s.id = m.session_id
     LEFT JOIN messages u ON u.id = m.reply_to AND u.session_id = m.session_id
-    WHERE s.user_email = ?1 AND m.role = 'assistant'
+    WHERE s.user_email = ?1 AND m.role = 'assistant' AND ${visibleHistorySql("?2")}
       AND (m.turn_status IN ('queued', 'running')
         OR ((m.turn_status IS NULL OR m.turn_status <> 'ok')
           AND m.id = (SELECT m2.id FROM messages m2 WHERE m2.session_id = m.session_id AND m2.role = 'assistant' ORDER BY m2.ts DESC LIMIT 1)))
@@ -339,6 +349,7 @@ const Q = {
     SELECT a.assistant_id, a.status, COUNT(*) AS n, MAX(a.ts) AS last_ts
     FROM audit_log a JOIN sessions s ON s.id = a.session_id
     WHERE s.user_email = ?1 AND a.assistant_id IN (SELECT value FROM json_each(?2))
+      AND ${visibleHistorySql("?3")}
     GROUP BY a.assistant_id, a.status
   `),
   // The newest task of each chat of one account that ended "ok": open again
@@ -352,6 +363,7 @@ const Q = {
     JOIN sessions s ON s.id = m.session_id
     LEFT JOIN messages u ON u.id = m.reply_to AND u.session_id = m.session_id
     WHERE s.user_email = ?1 AND m.role = 'assistant' AND m.turn_status = 'ok'
+      AND ${visibleHistorySql("?2")}
       AND m.id = (SELECT m2.id FROM messages m2 WHERE m2.session_id = m.session_id AND m2.role = 'assistant' ORDER BY m2.ts DESC LIMIT 1)
   `),
   // The latest task of every chat on this bridge (all accounts), for the
@@ -398,7 +410,19 @@ const EQ = {
 /** Authorise a device key. Re-pairing a revoked key makes it valid again. */
 export function addE2eDevice({ pubkey, deviceId, email, label, platform, pairedVia }) {
   const now = Date.now();
-  EQ.insert.run(pubkey, deviceId, email, String(label || "Device").slice(0, 80), String(platform || "web").slice(0, 20), pairedVia, now, now);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    // Preserve local pairing evidence even when a device later changes its
+    // pairing route. Keep paired_via itself as the latest route for callers.
+    const previous = EQ.get.get(pubkey);
+    if (previous?.paired_via === "localhost") kvSet("scout.local-owner.v1:" + previous.email.toLowerCase(), "1");
+    if (pairedVia === "localhost") kvSet("scout.local-owner.v1:" + email.toLowerCase(), "1");
+    EQ.insert.run(pubkey, deviceId, email, String(label || "Device").slice(0, 80), String(platform || "web").slice(0, 20), pairedVia, now, now);
+    db.exec("COMMIT");
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* SQLite may already have rolled back */ }
+    throw error;
+  }
 }
 
 /** The device row for a key, or null. Callers must check revoked_at. */
@@ -555,6 +579,12 @@ export function kvGet(key) {
   return Q.kvGet.get(key)?.value ?? null;
 }
 
+// Ids of every live Scout marker, whatever their age. Retired or deleted
+// markers carry another value and do not count.
+export function liveScoutIds() {
+  return db.prepare("SELECT substr(key,10) AS id FROM bridge_kv WHERE key LIKE 'scout.v1:%' AND value = '1'").all().map(r => r.id);
+}
+
 export function kvSet(key, value) {
   Q.kvSet.run(key, String(value));
 }
@@ -576,8 +606,73 @@ export function sessionOwner(sid) {
   return row ? row.user_email : null;
 }
 
-export function deleteSession(sid, email) {
-  return Q.deleteSession.run(sid, email);
+const localPairingOwners = db.prepare(`
+  SELECT email FROM e2e_devices WHERE paired_via = 'localhost'
+  UNION
+  SELECT substr(key,length('scout.local-owner.v1:') + 1) AS email FROM bridge_kv
+  WHERE key GLOB 'scout.local-owner.v1:*' AND value = '1'
+`);
+
+// A remote account can update its chats and mint more device codes. Neither
+// action is evidence of local ownership. Keep historical local pairings in
+// this check so revoking a device cannot silently change the inferred owner.
+export function mayReserveScout(email, ownerEmail) {
+  if (!email) return false;
+  if (ownerEmail) return email.toLowerCase() === ownerEmail.toLowerCase();
+  const owners = new Set(localPairingOwners.all().map(row => row.email.toLowerCase()));
+  return owners.size === 1 && owners.has(email.toLowerCase());
+}
+
+// Only publish a new binding with all three keys. Recheck durable state
+// under the writer lock so a concurrent retirement cannot be overwritten.
+export function reserveScoutSession(sid, principal, account, { email, ownerEmail } = {}) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const keys = ["scout.principal.v1:", "scout.owner.v1:", "scout.v1:"].map(k => k + sid);
+    const free = mayReserveScout(email,ownerEmail) && sessionOwner(sid) === null && kvGet("scout.discarded.v1:" + principal) === null &&
+      keys.every(k => kvGet(k) === null);
+    if (free) {
+      kvSet(keys[0], principal);
+      kvSet(keys[1], account);
+      kvSet(keys[2], "1");
+    }
+    db.exec("COMMIT");
+    return free;
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* SQLite may already have rolled back */ }
+    throw error;
+  }
+}
+
+// Commit the owner-scoped delete, cascading history deletion and ID
+// retirement together. A process exit between statements rolls back all.
+export function deleteSession(sid, email, principal, discardedKey, scoutOnly = false) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const marker = "scout.v1:" + sid;
+    const state = kvGet(marker);
+    const owner = sessionOwner(sid);
+    // A client-side Scout id may be stale or point at a normal chat.
+    // Check alongside deletion under the same immediate transaction.
+    if (scoutOnly && owner !== null && state !== "1") {
+      db.exec("COMMIT");
+      return {changes:0, empty:false, conflict:true};
+    }
+    const empty = owner === null && state === "1" && !!principal &&
+      kvGet("scout.principal.v1:" + sid) === principal;
+    const changes = owner === email ? Q.deleteSession.run(sid, email).changes : 0;
+    if (changes || empty) {
+      kvSet(marker, state === "1" ? "deleted" : "retired");
+    } else if (owner === null && state === null && discardedKey) {
+      // A discard can overtake even the first Scout access request.
+      kvSet(discardedKey, "1");
+    }
+    db.exec("COMMIT");
+    return { changes, empty };
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* SQLite may already have rolled back */ }
+    throw error;
+  }
 }
 
 export function listMessages(sid, email) {
@@ -609,12 +704,12 @@ const SQ = {
   scanMessages: db.prepare(`
     SELECT m.id, m.session_id, m.role, m.content, m.ts, s.title AS session_title
     FROM messages m JOIN sessions s ON s.id = m.session_id
-    WHERE s.user_email = ? AND m.content <> ''
+    WHERE s.user_email = ?1 AND m.content <> '' AND ${visibleHistorySql("?2")}
     ORDER BY m.ts DESC
   `),
   scanSessions: db.prepare(`
-    SELECT id, title, updated_at FROM sessions
-    WHERE user_email = ? ORDER BY updated_at DESC LIMIT 500
+    SELECT s.id, s.title, s.updated_at FROM sessions s
+    WHERE s.user_email = ?1 AND ${visibleHistorySql("?2")} ORDER BY s.updated_at DESC LIMIT 500
   `),
   // Tool steps: the command as it ran and what it printed. Rows without an
   // assistant_id are skipped — the transcript hangs steps off their answer, so a
@@ -623,7 +718,7 @@ const SQ = {
     SELECT a.id, a.session_id, a.assistant_id, a.tool, a.summary, a.status, a.ts,
            a.input_full, a.output, s.title AS session_title
     FROM audit_log a JOIN sessions s ON s.id = a.session_id
-    WHERE s.user_email = ? AND a.assistant_id IS NOT NULL
+    WHERE s.user_email = ?1 AND a.assistant_id IS NOT NULL AND ${visibleHistorySql("?2")}
     ORDER BY a.ts DESC
   `),
 };
@@ -707,14 +802,15 @@ function stepMatch(row, needle) {
  * work for a history far larger than a laptop's: past it the answer says so
  * (`truncated`) instead of quietly pretending the older chats hold nothing.
  */
-export function searchHistory(email, query, { limit = 40, maxScan = 20000 } = {}) {
+export function searchHistory(email, query, { limit = 40, maxScan = 20000, visibleScoutIds = null } = {}) {
   const needle = String(query || "").trim().toLocaleLowerCase("de");
   const hits = [];
   const sessions = [];
   const steps = [];
   if (needle.length < 2) return { hits, sessions, steps, scanned: 0, truncated: false };
 
-  for (const r of SQ.scanSessions.all(email)) {
+  const visibility = visibleScoutIds === null ? null : JSON.stringify(visibleScoutIds);
+  for (const r of SQ.scanSessions.all(email, visibility)) {
     const title = String(r.title || "");
     const at = title.toLocaleLowerCase("de").indexOf(needle);
     if (at < 0) continue;
@@ -724,7 +820,7 @@ export function searchHistory(email, query, { limit = 40, maxScan = 20000 } = {}
 
   let scanned = 0;
   let truncated = false;
-  for (const r of SQ.scanMessages.iterate(email)) {
+  for (const r of SQ.scanMessages.iterate(email, visibility)) {
     if (scanned >= maxScan) { truncated = true; break; }
     scanned++;
     const content = String(r.content || "");
@@ -748,7 +844,7 @@ export function searchHistory(email, query, { limit = 40, maxScan = 20000 } = {}
   // more steps than messages, and letting them share a budget would mean a busy
   // week of Bash calls pushing the answers out of the result.
   let stepScanned = 0;
-  for (const r of SQ.scanSteps.iterate(email)) {
+  for (const r of SQ.scanSteps.iterate(email, visibility)) {
     if (stepScanned >= maxScan) { truncated = true; break; }
     stepScanned++;
     const m = stepMatch(r, needle);
@@ -915,9 +1011,10 @@ export function getAuditStep(id, email) {
   try { return Q.getAuditStep.get(String(id), email) || null; } catch { return null; }
 }
 /** Read the audit trail for a user, newest first. */
-export function listAudit(email, { sinceTs = 0, limit = 500 } = {}) {
+export function listAudit(email, { sinceTs = 0, limit = 500, visibleScoutIds = null } = {}) {
   const lim = Math.max(1, Math.min(2000, Number(limit) || 500));
-  return Q.listAudit.all(email, Number(sinceTs) || 0, lim);
+  const visibility = visibleScoutIds === null ? null : JSON.stringify(visibleScoutIds);
+  return Q.listAudit.all(email, Number(sinceTs) || 0, lim, visibility);
 }
 /**
  * Any row still 'running' at startup can't actually be running — the process
@@ -944,25 +1041,26 @@ export function requestSnippet(text, maxLen = 160) {
  * open tasks (running, queued, or a chat's newest one that did not end "ok")
  * are always included, whatever their age. `limited` says the history was cut.
  */
-export function listTasks(email, { sinceTs = 0, limit = 100, isBlocked = null } = {}) {
+export function listTasks(email, { sinceTs = 0, limit = 100, isBlocked = null, visibleScoutIds = null } = {}) {
   const lim = Math.max(1, Math.min(500, Number(limit) || 100));
   const since = Math.max(0, Number(sinceTs) || 0);
+  const visibility = visibleScoutIds === null ? null : JSON.stringify(visibleScoutIds);
   let rows = [];
   let limited = false;
   try {
-    const recent = Q.listTasks.all(email, since, lim);
+    const recent = Q.listTasks.all(email, since, lim, visibility);
     limited = recent.length === lim;
     const seen = new Set(recent.map((r) => r.id));
     rows = recent;
-    for (const r of Q.listOpenTasks.all(email)) if (!seen.has(r.id)) { seen.add(r.id); rows.push(r); }
+    for (const r of Q.listOpenTasks.all(email, visibility)) if (!seen.has(r.id)) { seen.add(r.id); rows.push(r); }
     // A chat whose saved work state says it is blocked is open too, even
     // when its last answer ended "ok".
-    if (isBlocked) for (const r of Q.listLatestOkTasks.all(email)) if (!seen.has(r.id) && isBlocked(r.session_id)) { seen.add(r.id); rows.push(r); }
+    if (isBlocked) for (const r of Q.listLatestOkTasks.all(email, visibility)) if (!seen.has(r.id) && isBlocked(r.session_id)) { seen.add(r.id); rows.push(r); }
     rows.sort((a, b) => b.ts - a.ts);
   } catch { return { tasks: [], limited: false }; }
   const steps = new Map();
   try {
-    for (const r of Q.listTaskSteps.all(email, JSON.stringify(rows.map((t) => t.id)))) {
+    for (const r of Q.listTaskSteps.all(email, JSON.stringify(rows.map((t) => t.id)), visibility)) {
       const s = steps.get(r.assistant_id) || { total: 0, done: 0, failed: 0, running: 0, interrupted: 0, lastAt: null };
       const k = ["done", "failed", "running", "interrupted"].includes(r.status) ? r.status : "interrupted";
       s[k] += r.n;

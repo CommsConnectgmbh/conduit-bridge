@@ -29,6 +29,7 @@ export { VAPID_ENV, takeVapidKeyFromEnv } from "./vapid-env.mjs";
 const VAPID_FILE = "vapid-private.key";
 const VAPID_FP_KEY = "vapid_public_fp";
 const PUSH_TEST_THROTTLE_MS = 60_000;
+const PUSH_REJECTIONS = new Set([400, 401, 403, 404, 405, 410, 413, 429]);
 
 /**
  * Key resolution, failing closed on a change: a new key would silently
@@ -56,10 +57,12 @@ export function resolveVapid({ envKey, dbDir }) {
   return { keys, reason: null };
 }
 
-export function createPhase4({ dbDir, db, emergency, journal = null, log, claudeBin, claudeModel, knownOwners, activeTurns, maxTurns, vapidEnvKey, todos = null, connections = null, ownerEmail = () => null }) {
+export function createPhase4({ dbDir, db, emergency, journal = null, log, claudeBin, claudeModel, knownOwners, activeTurns, maxTurns, vapidEnvKey, todos = null, connections = null, ownerEmail = () => null, send = sendPush }) {
   let summarizing = 0;
   const testPushes = new Set(); // AbortControllers of /api/push/test sends
+  const scoutSends = new Set();
   const alertRuns = new Set();  // runCommand handles of alert deliveries
+  let shuttingDown = false;
   let vapid = { keys: null, reason: "not_configured" };
   const lastPushTest = new Map();
 
@@ -126,19 +129,18 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     return { ok, errorClass: r.errorClass, sessionId: sid, messageId: assistantId, text, todos: ok && !r.truncated && split.found ? split.todos : null, usage: r.usage, durationMs: r.durationMs };
   }
 
-  async function pushOne(sub, payload, signal) {
+  async function pushOne(sub, payload, signal, cfg = config()) {
     if (!vapid.keys) return "off";
-    const cfg = config();
     try {
-      const { status } = await sendPush({ subscription: sub, payload, keys: vapid.keys, subject: cfg.push.contact, signal });
+      const { status } = await send({ subscription: sub, payload, keys: vapid.keys, subject: cfg.push.contact, signal });
       if (status >= 200 && status < 300) { recordPushResult(sub.endpoint, "sent"); return "sent"; }
       if (status === 404 || status === 410) { deletePushEndpoint(sub.endpoint); return "failed"; }
       if (status === 401 || status === 403) { recordPushResult(sub.endpoint, "vapid_rejected"); return "vapid_rejected"; }
       recordPushResult(sub.endpoint, "failed");
-      return "failed";
+      return PUSH_REJECTIONS.has(status) ? "failed" : "unknown";
     } catch {
       recordPushResult(sub.endpoint, "failed");
-      return "failed";
+      return "unknown";
     }
   }
 
@@ -149,6 +151,58 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     if (!subs.length) return "off";
     const results = await Promise.all(subs.map((s) => pushOne(s, payload, signal)));
     return results.includes("sent") ? "sent" : "failed";
+  }
+
+  /** One run of the owner's alerts.deliver command. */
+  async function deliverAlert(cfg, { kind, title, text, appHint, signal }) {
+    let stop, started = false;
+    if (signal?.aborted) return "off";
+    try { checkExecutable(cfg.alerts.deliver[0]); } catch { return "failed"; }
+    try {
+      const payload = { version: 1, kind: "alert", alert: String(kind).slice(0, 40), title: String(title).slice(0, 80), status: "alert", summary: String(text).slice(0, 2000), appHint };
+      const out = await runCommand({ argv: cfg.alerts.deliver, stdin: JSON.stringify(payload), timeoutMs: DELIVER_TIMEOUT_MS,
+        env: commandEnv(process.env, cfg.tz), cwd: join(dbDir, "automations-work"),
+        // Reachable for the emergency stop and shutdown, like every other command.
+        register: (h, on) => {
+          if (on) {
+            alertRuns.add(h);
+            started = Number.isInteger(h.pid);
+            stop = () => h.stop();
+            signal?.addEventListener("abort", stop, { once: true });
+          } else alertRuns.delete(h);
+        } });
+      if (out.spawnError && !started) return "failed";
+      return out.code === 0 && !out.timedOut && !out.stopped && !out.tooLarge ? "sent" : "unknown";
+    } catch { return "unknown"; }
+    finally { if (stop) signal?.removeEventListener("abort", stop); }
+  }
+
+  const scoutConfig = () => automations.enabled ? config() : null;
+  const abortScoutSends = () => { for (const controller of scoutSends) controller.abort(); };
+  /** Where a notice from Scout can go right now: a device with push, else the
+   *  owner's alert command, else nowhere. */
+  function scoutChannel() {
+    const cfg = scoutConfig();
+    if (cfg?.push && vapid.keys && pushSubscriptionsForOwner(cfg.owner).length) return "push";
+    return cfg?.alerts?.deliver ? "message" : null;
+  }
+  /** A notice from Scout: by push, and only if no device took it by the alert
+   *  command, so it never arrives twice. Nothing during the emergency stop. */
+  async function scoutNotice({ email, title, text, signal: permission }) {
+    const cfg = scoutConfig();
+    if (!cfg || cfg.owner !== email?.toLowerCase() || emergency?.active || shuttingDown || permission?.aborted) return "off";
+    const controller = new AbortController();
+    const signal = permission ? AbortSignal.any([permission, controller.signal]) : controller.signal;
+    scoutSends.add(controller);
+    try {
+      const subs = cfg.push && vapid.keys ? pushSubscriptionsForOwner(cfg.owner) : [];
+      const payload = { t: "scout", title, body: text };
+      const results = await Promise.all(subs.map(sub => pushOne(sub, payload, signal, cfg)));
+      if (results.includes("sent")) return "sent";
+      if (signal.aborted || emergency?.active || scoutConfig() !== cfg || results.includes("unknown")) return "unknown";
+      if (!cfg.alerts?.deliver) return subs.length ? "failed" : "off";
+      return await deliverAlert(cfg, { kind: "scout", title, text, appHint: "Scout in Conduit öffnen", signal });
+    } finally { scoutSends.delete(controller); }
   }
 
   /**
@@ -165,19 +219,7 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     const res = [];
     if (cfg.alerts.deliver) {
       if (emergency?.active) res.push("held");
-      else {
-        let r = "failed";
-        try {
-          checkExecutable(cfg.alerts.deliver[0]);
-          const payload = { version: 1, kind: "alert", alert: String(kind).slice(0, 40), title: String(title).slice(0, 80), status: "alert", summary: String(text).slice(0, 2000), appHint: "Details in Conduit" };
-          const out = await runCommand({ argv: cfg.alerts.deliver, stdin: JSON.stringify(payload), timeoutMs: DELIVER_TIMEOUT_MS,
-            env: commandEnv(process.env, cfg.tz), cwd: join(dbDir, "automations-work"),
-            // Reachable for the emergency stop and shutdown, like every other command.
-            register: (h, on) => { if (on) alertRuns.add(h); else alertRuns.delete(h); } });
-          r = out.code === 0 && !out.timedOut && !out.stopped ? "sent" : "failed";
-        } catch { r = "failed"; }
-        res.push(r);
-      }
+      else res.push(await deliverAlert(cfg, { kind, title, text, appHint: "Details in Conduit" }));
     }
     if (cfg.alerts.push) {
       let r = "failed";
@@ -300,21 +342,29 @@ export function createPhase4({ dbDir, db, emergency, journal = null, log, claude
     },
     /** After the app changed the briefing or the connections. */
     reload() {
+      abortScoutSends();
       automations.reload();
       ensureVapid();
       return automations.status();
     },
     alert,
+    scoutNotice,
+    scoutChannel,
+    scoutOwner: () => scoutConfig()?.owner || null,
+    owner: () => config()?.owner || null,
     isOwner,
     tz: () => config()?.tz || null,
     summarizingCount: () => summarizing,
     /** Emergency stop: every automation stage and every test push. */
     stopAll() {
+      abortScoutSends();
       for (const ac of testPushes) ac.abort();
       for (const h of alertRuns) { try { h.stop(); } catch {} }
       return automations.stopAll();
     },
     killAllNow() {
+      shuttingDown = true;
+      abortScoutSends();
       for (const ac of testPushes) ac.abort();
       for (const h of alertRuns) { try { h.killNow(); } catch {} }
       automations.killAllNow();
