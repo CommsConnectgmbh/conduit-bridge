@@ -7,6 +7,7 @@
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
+if (process.argv.includes("--help")) { process.stdout.write("Usage: claude [options]\n  --replay-user-messages  Re-emit user messages\n"); process.exit(0); }
 if (process.env.FAKE_CLAUDE_ARGV) appendFileSync(process.env.FAKE_CLAUDE_ARGV, JSON.stringify(process.argv.slice(2)) + "\n");
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const sid = "11111111-2222-3333-4444-555555555555";

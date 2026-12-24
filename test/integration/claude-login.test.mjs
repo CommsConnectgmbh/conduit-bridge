@@ -144,6 +144,7 @@ const LOG = ${JSON.stringify(fakeLog)};
 // sign-in state lives in that profile's folder, like the real CLI's would.
 const STATUS = process.env.CLAUDE_CONFIG_DIR ? process.env.CLAUDE_CONFIG_DIR + "/fake-status.json" : process.env.FAKE_STATUS_FILE;
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+if (process.argv.includes("--help")) process.exit(0);
 if (process.argv[2] === "auth") {
   appendFileSync(LOG, JSON.stringify({ pid: process.pid, ppid: process.ppid, auth: process.argv[3], cfg: process.env.CLAUDE_CONFIG_DIR || null, token: !!process.env.CLAUDE_CODE_OAUTH_TOKEN, browser: process.env.BROWSER || null }) + "\\n");
   if (process.argv[3] === "status") {

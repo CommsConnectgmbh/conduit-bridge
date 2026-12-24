@@ -26,16 +26,17 @@
  * they linger for minutes after every turn, and counting them meant a normally
  * used bridge never found a quiet moment and security fixes never landed.
  * Queued prompts live in memory only (their user message is already in the
- * DB), so each one counts.
+ * DB), so each one counts. `background` is the number of warm processes still
+ * at work after their turn ended (warm.mjs backgroundCount).
  */
-export function countBusyWork(runtime, { alexaBusy = false } = {}) {
+export function countBusyWork(runtime, { alexaBusy = false, background = 0 } = {}) {
   let n = 0;
   for (const r of runtime.values()) {
     if (r.inflight && !r.inflight.done) n++;
     n += r.promptQueue?.length || 0;
   }
   if (alexaBusy) n++;
-  return n;
+  return n + background;
 }
 
 const DEFAULT_RETRY_MS = 30_000;
