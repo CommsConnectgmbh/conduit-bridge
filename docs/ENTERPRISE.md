@@ -288,6 +288,7 @@ Paths set in `.env.local` (`DB_DIR`, `LOG_DIR`, `PASTE_DIR`, `CONDUIT_MODELS_DIR
 | `AGY_BIN`, `AGY_MODEL` | Antigravity binary and model | `~/.local/bin/agy`, first model listed by `agy models` |
 | `OLLAMA_HOST`, `OLLAMA_MODEL` | Ollama service and default model | `http://127.0.0.1:11434`, first installed |
 | `CONDUIT_WARM`, `CONDUIT_WARM_MAX`, `CONDUIT_WARM_IDLE_MS` | Long-lived Claude processes per chat | on, 4, 480000 |
+| `CONDUIT_WARM_BG_MAX_MS` | How long a background task (agent, Bash command) keeps its Claude process from being ended as idle or evicted, counted from the start of the task (0 = not at all) | 14400000 |
 | `CONDUIT_MAX_CONCURRENT_TURNS` | Turns running at once | max(4, 2 x `CONDUIT_WARM_MAX`) |
 | `CONDUIT_MAX_RUNTIME_SESSIONS` | Chats held in memory | 200 |
 | `CONDUIT_TURN_STALL_MS` | End a turn after this long without output | 900000 |

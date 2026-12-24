@@ -145,6 +145,7 @@ before(async () => {
   writeFileSync(fake, `#!${process.execPath}
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+if (process.argv.includes("--help")) process.exit(0);
 if (process.argv[2] === "auth") { process.stdout.write(JSON.stringify({ loggedIn: true }) + "\\n"); process.exit(0); }
 const LOG = ${JSON.stringify(fakeLog)};
 const SECRET = ${JSON.stringify(SECRET)};
@@ -173,6 +174,11 @@ function run(raw) {
     // One block larger than an encrypted frame, then more text right behind
     // it: the bridge sends both without waiting in between.
     text("B".repeat(200000)); text("tail " + tag); result();
+  }
+  else if (sc === "hook-answer") {
+    // claude 2.1.354 when a hook answers a slash command: no model turn, no
+    // confirmation of the prompt, the answer only in the result.
+    out({ type: "result", subtype: "success", is_error: false, num_turns: 0, result: "UserPromptExpansion operation blocked by hook:\\nhook answer " + tag });
   }
   else if (sc === "empty-warm") {
     // A warm process that really ends the prompt without text, stays up and
@@ -441,6 +447,19 @@ test("an answer larger than an encrypted frame arrives whole, with the text behi
   // and closed it.
   await c.prompt("BIG2", "ok");
   assert.equal((await c.waitFor(isTerminal("a-BIG2"), "BIG2 terminal")).type, "done");
+  await c.close();
+});
+
+test("a command answered by a hook shows that answer and runs once", { skip: !POSIX }, async () => {
+  const c = await client();
+  await c.prompt("P8h", "hook-answer");
+  const t = await c.waitFor(isTerminal("a-P8h"), "P8h terminal");
+  assert.equal(t.type, "done", JSON.stringify(t));
+  const hist = await c.call("GET", `/api/sessions/${SID}/messages`);
+  const row = assistantRow(hist.body.messages, "a-P8h");
+  assert.equal(row.content, "UserPromptExpansion operation blocked by hook:\nhook answer P8h");
+  assert.equal(row.turnStatus, "ok");
+  assert.deepEqual(runsOf("P8h").map((r) => r.warm), [true], "no second run");
   await c.close();
 });
 

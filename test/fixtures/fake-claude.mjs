@@ -16,6 +16,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+if (process.argv.includes("--help")) { process.stdout.write("Usage: claude [options]\n  --replay-user-messages  Re-emit user messages\n"); process.exit(0); }
 const HOME = process.env.FAKE_CLAUDE_HOME;
 const argv = process.argv.slice(2);
 const opt = (name) => { const i = argv.indexOf(name); return i === -1 ? null : argv[i + 1]; };
