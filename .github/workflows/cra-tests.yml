@@ -1,0 +1,57 @@
+name: CRA release archive
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  release-archive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26.13.1
+          package-manager-cache: false
+      - name: Archive a release and verify it
+        run: |
+          set -euo pipefail
+          a="$RUNNER_TEMP/archive"
+          # ignored and uncommitted files in the checkout must not reach the release
+          echo KEY=probe > src/.env
+          echo untracked > src/untracked-probe.txt
+          git config status.showUntrackedFiles no
+          scripts/cra/archive-release.sh "$a"
+          if tar -tzf "$a/public/bridge/v3/bridge.tar.gz" | grep -E '\.env$|untracked-probe'; then exit 1; fi
+          echo "probe files not in the release"
+          rm src/.env src/untracked-probe.txt
+          (cd "$a" && sha256sum -c SHA256SUMS && cat release.txt)
+          node -e '
+            const bom = require(process.argv[1]), lock = require("./package-lock.json");
+            const want = new Set(Object.entries(lock.packages).filter(([k, v]) => k && !v.dev)
+              .map(([k, v]) => (v.name || k.split("node_modules/").pop()) + "@" + v.version));
+            const have = new Set(bom.components.map((c) => decodeURIComponent(c.purl.replace("pkg:npm/", "").split("?")[0])));
+            const miss = [...want].filter((x) => !have.has(x)), extra = [...have].filter((x) => !want.has(x));
+            console.log("name@version lockfile", want.size, "sbom", have.size, "missing", miss.length, "extra", extra.length);
+            if (bom.bomFormat !== "CycloneDX" || miss.length || extra.length) process.exit(1);
+          ' "$a/sbom.cdx.json"
+          # an existing archive is refused for that reason and stays byte for byte
+          before=$(find "$a" -type f -exec sha256sum {} + | sort)
+          if msg=$(scripts/cra/archive-release.sh "$a" 2>&1); then exit 1; fi
+          echo "$msg"
+          grep -q "never overwritten" <<< "$msg"
+          [ "$before" = "$(find "$a" -type f -exec sha256sum {} + | sort)" ]
+          echo "second run refused, archive unchanged"
+          # a failing step leaves no output folder
+          mkdir "$RUNNER_TEMP/bin"
+          printf '#!/bin/sh\n[ "$1" = --version ] && echo 11.20.0 && exit 0\nexit 7\n' > "$RUNNER_TEMP/bin/npm"
+          chmod +x "$RUNNER_TEMP/bin/npm"
+          if PATH="$RUNNER_TEMP/bin:$PATH" scripts/cra/archive-release.sh "$RUNNER_TEMP/broken"; then exit 1; fi
+          [ ! -e "$RUNNER_TEMP/broken" ]
+          echo "failed run left no folder"
